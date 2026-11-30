@@ -288,6 +288,12 @@ def project(path, account, cid, client, groups, trades, fills, account_position,
                     errors.append('Order identity unavailable or ambiguous: '+ref+':'+role+
                                   ' (order_id='+str(oid)+', perm_id='+str(perm)+', matches='+str(len(unique))+')');continue
                 t=next(iter(unique.values()));o=t.order
+                archived_row = g.get('terminal', {}).get(role, {}) if ref in archived_refs else {}
+                if (set(g['ids']) == {'entry'} and archived_row.get('filled') == 0
+                        and archived_row.get('status') in ('Cancelled', 'ApiCancelled')
+                        and (t.orderStatus.status not in ('Cancelled', 'ApiCancelled') or t.orderStatus.filled != 0)):
+                    errors.append('Archived cancellation conflicts with broker order: '+ref+':'+role)
+                    continue
                 expected_action=('BUY' if g['side']==1 else 'SELL') if role.split('_')[0]=='entry' else ('SELL' if g['side']==1 else 'BUY')
                 if o.orderRef!=ref or o.action!=expected_action or (perm and (o.permId or t.orderStatus.permId)!=perm) or o.clientId not in (0,client):
                     conflict('Order identity conflict: '+ref+':'+role);continue

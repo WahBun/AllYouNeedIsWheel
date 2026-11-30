@@ -16,12 +16,17 @@ def offline(*args, **kwargs):
 for name in ('connect', 'connect_ex', 'bind', 'sendto'):
     setattr(socket.socket, name, offline)
 from test_full_close_handoff import FullCloseHandoffTests
+from test_cancelled_entry_handoff import CancelledEntryHandoffTests
 from api.services.stock_chart import stock_chart
 from types import SimpleNamespace
-case = FullCloseHandoffTests()
+cancelled = sys.argv[1] == 'cancelled'
+case = CancelledEntryHandoffTests() if cancelled else FullCloseHandoffTests()
 case.setUp()
 try:
-    _, trade, _ = case.prepare_order('OPT', 'IWM', 'P', -1, True, True)
+    if cancelled:
+        trade, pending = case.prepare_order()
+    else:
+        _, trade, _ = case.prepare_order('OPT', 'IWM', 'P', -1, True, True)
     fixture = case.f
     place = fixture.conn.ib.placeOrder.side_effect
     def acknowledge(contract, order):
@@ -47,6 +52,10 @@ try:
         message = json.loads(line)
         if message == 'state':
             value = fixture.service.state(fixture.conn, 7)
+        elif message == 'pending':
+            value = [pending]
+        elif isinstance(message, dict) and 'check' in message:
+            value = fixture.service.request_status(fixture.conn, 7, message['check'], 'live')
         elif message == 'partial':
             trade = next(t for t in fixture.trades if not t.isDone())
             from datetime import datetime, timezone
@@ -70,11 +79,11 @@ finally:
     case.doCleanups()
 `;
 
-async function run() {
+async function run(scenario) {
   const root = path.resolve(__dirname, '../..');
   const harness = await start();
   const browser = await chromium.launch();
-  const processHandle = spawn(process.env.WHEEL_PYTHON || path.join(root, '.venv/bin/python'), ['-c', worker],
+  const processHandle = spawn(process.env.WHEEL_PYTHON || path.join(root, '.venv/bin/python'), ['-c', worker, scenario],
     {cwd:root, stdio:['pipe','pipe','inherit']});
   const replies = [];
   readline.createInterface({input:processHandle.stdout}).on('line', line => {
@@ -94,10 +103,19 @@ async function run() {
   try {
     const page = await browser.newPage({viewport:{width:1440, height:900}});
     const writes = [];
+    const checks = [];
+    if (scenario === 'cancelled') {
+      const [pending] = await broker('pending');
+      await page.addInitScript(id=>localStorage.setItem('wheel.web.pending:live:7',id),pending);
+    }
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url());
       if (url.origin !== harness.url) return route.abort();
       if (url.pathname.includes('/paper-chart/7')) {
+        if (request.method() === 'GET' && url.searchParams.has('request_id')) {
+          checks.push(url.searchParams.get('request_id'));
+          return route.fulfill({json:await broker({check:checks.at(-1)})});
+        }
         const body = request.method() === 'POST' ? request.postDataJSON() : 'state';
         if (body !== 'state') writes.push(body);
         return route.fulfill({json:await broker(body)});
@@ -109,8 +127,8 @@ async function run() {
       if (url.pathname.includes('stock-chart-stream')) return route.abort();
       if (url.pathname.includes('stock-chart/') || url.pathname.includes('stock-chart-latest/')) {
         const interval = Number(url.searchParams.get('interval'));
-        return route.fulfill({json:{con_id:7,symbol:'IWM',generation:'fixture',account_epoch:'mock-epoch',
-          interval,session:'all',security_type:'OPT',option_right:'P',currency:'USD',server_time:Date.now()/1000,
+        return route.fulfill({json:{con_id:7,symbol:scenario==='cancelled'?'TEST':'IWM',generation:'fixture',account_epoch:'mock-epoch',
+          interval,session:'all',security_type:'OPT',option_right:scenario==='cancelled'?'C':'P',currency:'USD',server_time:Date.now()/1000,
           bid:9.75,ask:10.25,quote_expires_at:Date.now()/1000+30,price_rules:[{low:0,increment:0.25}],
           bars:Array.from({length:100},(_,i)=>({time:1790947800+interval*60*i,open:10,close:10,high:12,low:8}))}});
       }
@@ -121,6 +139,11 @@ async function run() {
     await page.getByRole('button',{name:'Unlock trading',exact:true}).click();
     await frame.waitForFunction(()=>paperConfig.enabled && paperConfig.entry_editable && previous.length);
     const before = await broker('metrics');
+    if (scenario === 'cancelled') {
+      assert.ok(checks.length);
+      assert.equal(await page.evaluate(()=>localStorage.getItem('wheel.web.pending:live:7')),null);
+      assert.deepEqual(before.slice(0,2),[0,0]);
+    }
     const origin = await page.locator('#chart').boundingBox();
     const point = await frame.evaluate(()=>({x:plotLeft()+40, y:series.priceToCoordinate(entry)}));
     await page.mouse.move(origin.x+point.x,origin.y+point.y);
@@ -139,7 +162,8 @@ async function run() {
     await frame.waitForFunction(price=>!paperConfig.busy && paperConfig.entry===price,writes[0].price);
     const after = await broker('metrics');
     assert.deepEqual(after,[before[0]+1,0,before[2],before[3],writes[0].price]);
-    console.log('PASS archived full close, chart drag and confirm: one amendment of the original broker order');
+    console.log('PASS archived '+scenario+', chart drag and confirm: one amendment of the original broker order');
+    if (scenario === 'cancelled') return;
     await frame.locator('#order-type').press('Enter');
     await page.locator('#editor').waitFor({state:'visible'});
     assert.equal(await page.locator('#edit-tif').inputValue(),'DAY');
@@ -208,4 +232,4 @@ async function run() {
     await Promise.all([exited,harness.close()]);
   }
 }
-run().catch(error=>{console.error(error);process.exitCode=1;});
+run('full close').then(()=>run('cancelled')).catch(error=>{console.error(error);process.exitCode=1;});
