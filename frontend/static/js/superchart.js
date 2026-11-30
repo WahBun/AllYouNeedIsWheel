@@ -423,7 +423,7 @@ async function loadHistory(body){
  try{
   const page=await chartLayout.readHistory({cid,interval,session,epoch},body.before,controller.signal,recent);
   if(token!==generation||key!==historyKey())return;
-  if(!page.bars?.length){$('market-status').textContent='No earlier bars returned; retry later';return;}
+  if(!page.bars?.length){frame.contentWindow.chartHistoryPageApplied?.(recent,false);$('market-status').textContent='No earlier bars returned; retry later';return;}
   const rows=new Map((page.bars||[]).map(b=>[b.time,b]));for(const b of packet.bars||[])rows.set(b.time,b);
   packet={...packet,mode:'snapshot',bars:[...rows.values()].sort((a,b)=>a.time-b.time)};historyCaches.set(key,packet.bars);
   frame.contentWindow.chartHistoryPageApplied?.(recent);

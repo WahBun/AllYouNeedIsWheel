@@ -5,17 +5,31 @@
  const futuresIntradayRTH=p=>p?.security_type==='FUT'&&p.session==='rth'&&[1,3,5,10,15].includes(p.interval);
  const needsWeekSeed=p=>p?.interval===60||(futuresIntradayRTH(p)&&(window.frameElement?.id==='chart'||p.interval===15));
  let weekSeedKey='',weekSeedDone=false,weekSeedRetry=0,historyGestureUntil=0;
+ let weekSeedReturned=false,rectangleHistoryRequested=false;
  function requestWeekSeed(){
   const p=countdownPacket;
   if(!needsWeekSeed(p)||!previous.length)return;
   const identity=JSON.stringify([key,p.account_epoch]);
-  if(identity!==weekSeedKey){weekSeedKey=identity;weekSeedDone=false;weekSeedRetry=0;}
+  if(identity!==weekSeedKey){weekSeedKey=identity;weekSeedDone=false;weekSeedRetry=0;weekSeedReturned=false;rectangleHistoryRequested=false;}
   if(weekSeedDone||Date.now()<weekSeedRetry)return;
   weekSeedRetry=Date.now()+30000;
   const body={con_id:p.con_id,before:previous[0].time,interval:p.interval,session:p.session,recent:true};
   queueMicrotask(()=>window.webkit?.messageHandlers.historyRequest?.postMessage(body));
  }
- window.chartHistoryPageApplied=recent=>{if(recent)weekSeedDone=true;};
+ // Recheck after the recent page is applied. A saved box can need one older
+ // page to fill the visible blank space, even when that recent page was empty.
+ window.requestRectangleHistory=()=>{
+  if(countdownPacket?.interval!==60||!weekSeedReturned||rectangleHistoryRequested)return;
+  if(!window.chartDrawingActions?.needsRectangleHistory())return;
+  rectangleHistoryRequested=true;
+  window.requestDetailedChartHistory();
+ };
+ window.chartHistoryPageApplied=(recent,hasBars=true)=>{
+  if(!recent)return;
+  if(hasBars)weekSeedDone=true;
+  weekSeedReturned=true;
+  queueMicrotask(window.requestRectangleHistory);
+ };
  window.resumeChartHistory=()=>{weekSeedRetry=0;requestWeekSeed();};
  window.requestDetailedChartHistory=()=>{
   const p=countdownPacket;if(p?.interval!==60||!previous.length)return;

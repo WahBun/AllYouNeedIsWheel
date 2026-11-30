@@ -190,6 +190,33 @@ final class ChartViewportTests: XCTestCase {
         }
     }
 
+    func testHourlyRectangleWaitsForItsHistoricalAnchor() async throws {
+        let (web, window) = try await loadNativeChart(includeDrawingTools: true)
+        defer { window.isHidden = true; web.removeFromSuperview(); web.stopLoading() }
+        let result = try await web.callAsyncJavaScript("""
+        const bars=[20,23,24,25,27,30].flatMap(day=>Array.from({length:day===27?4:7},(_,hour)=>({
+          time:Date.UTC(2026,10,day,14+hour,30)/1000,open:100,high:104,low:96,close:101
+        })));
+        const packet={con_id:7,interval:60,generation:'hourly',session:'rth'};
+        const first=bars[5].time, last=bars.at(-4).time;
+        const paint=()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+        const edge=()=>document.querySelector('[data-drawing=box] > [fill]:not([fill="none"])').getBBox();
+        configure({con_id:7,entry:0,display:{nativeCompact:true}});
+        receive({...packet,bars:bars.slice(-14)});
+        configureDrawings({key:'hourly-box',value:{drawings:[{id:'box',type:'rect',
+          p:[{time:last,price:103},{time:first,price:97}]}]}});
+        await paint();
+        const clipped=edge();
+        const coldAligned=Math.abs(clipped.x-timeToScreenCoordinate(previous[0].time))<1;
+        receive({...packet,bars});
+        await paint();
+        const full=edge();
+        return [coldAligned,Math.abs(full.x-timeToScreenCoordinate(first))<1,
+          Math.abs(full.x+full.width-timeToScreenCoordinate(last))<1];
+        """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(result as? [Bool], [true, true, true])
+    }
+
     func testFibPresetChangesOnlySelectedDrawing() async throws {
         let (web, window) = try await loadNativeChart(includeDrawingTools: true)
         defer { window.isHidden = true; web.removeFromSuperview(); web.stopLoading() }
