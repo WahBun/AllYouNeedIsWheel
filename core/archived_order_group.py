@@ -123,6 +123,32 @@ def full_close_handoff(db, account, cid, group, groups, completed_rows=None):
             and (result.get('initial_flat_submit') == rid or unfilled_submit_at_flat(rid, result.get('state') or {})))
 
 
+def _confirmed_unfilled_cancel(db, account, cid, group):
+    """Match the archived entry to its final chart cancellation receipt."""
+    if set(group['ids']) != {'entry'}:
+        return False
+    entry = group['terminal']['entry']
+    if entry.get('status') not in ('Cancelled', 'ApiCancelled') or entry.get('filled') != 0:
+        return False
+    receipts = db.execute("""SELECT result FROM chart_paper_requests
+        WHERE account=? AND json_extract(body,'$.con_id')=? AND json_extract(body,'$.expected_ref')=?
+          AND json_extract(body,'$.action')='edit_entry' AND json_extract(body,'$.cancel')=1
+        ORDER BY rowid DESC LIMIT 1""", (account, cid, group['ref']))
+    receipt = receipts.fetchone()
+    if not receipt or not receipt[0]:
+        return False
+    outcome = json.loads(receipt[0])
+    state = outcome.get('state') or {}
+    rows = state.get('orders') or []
+    return (outcome.get('success') is True and not outcome.get('awaiting_broker')
+            and outcome.get('status') in ('acknowledged', 'canceled', 'reconciled', 'done')
+            and state.get('known') is True and not state.get('sync_error') and state.get('active') is False
+            and state.get('status') == 'done' and state.get('position') == 0
+            and state.get('order_ref') == group['ref'] and state.get('side') == group['side']
+            and len(rows) == 1 and all(rows[0].get(k) == entry[k]
+                                       for k in ('role', 'order_id', 'status', 'quantity', 'filled')))
+
+
 def proven_flat(db, account, cid, client, group, groups, trades, fills):
     ref, ids = group['ref'], group['ids']
     perms, rows = group.get('perms', {}), group.get('terminal', {})
@@ -213,7 +239,9 @@ def proven_flat(db, account, cid, client, group, groups, trades, fills):
             return False
         expected[perm] = (role, action, filled)
         net += filled if action == 'BUY' else -filled
-    if net != 0 or not any(filled for _, _, filled in expected.values()):
+    if net != 0:
+        return False
+    if not any(filled for _, _, filled in expected.values()) and not _confirmed_unfilled_cancel(db, account, cid, group):
         return False
 
     # A contradictory historical observation must not disappear merely because
