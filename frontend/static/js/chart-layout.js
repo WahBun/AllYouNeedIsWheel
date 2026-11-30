@@ -274,7 +274,7 @@ window.installChartLayout=({frame,api,current,activate,holdings,executions,isKno
       this.data=this.buffer.accept({...this.data,bars,mode:'snapshot'});
       this.frame.contentWindow.chartHistoryPageApplied?.(recent);
       this.frame.contentWindow.receive({...this.data,bars:this.data.bars.slice()});
-     }
+     }else this.frame.contentWindow.chartHistoryPageApplied?.(recent,false);
     }
    }catch(error){if(seq===this.seq&&error.retryableReadBusy)this.historyRetry=Date.now()+2000;}
    finally{if(seq===this.seq){this.historyBusy=false;if(this.detailHistoryRequested){this.detailHistoryRequested=false;queueMicrotask(()=>this.loadHistory(this.data.bars?.[0]?.time));}}checkSwitch();}
