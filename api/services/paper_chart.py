@@ -214,7 +214,7 @@ class PaperChart:
                         db.execute('INSERT OR IGNORE INTO chart_paper_group_history VALUES(?,?,?,?)',(account,cid,ref,json.dumps(saved[ref])))
         return [g for ref,g in saved.items() if ref not in active_refs]
 
-    def group_projection(self, conn, account, cid, *, successor=None):
+    def group_projection(self, conn, account, cid, *, successor=None, stock_boundary=False):
         choices=self.group_choices(account,cid)
         if self.group_id and not choices:
             total=sum(float(p.position) for p in conn.ib.positions() if p.account==account and p.contract.conId==cid)
@@ -261,7 +261,7 @@ class PaperChart:
         total=sum(float(p.position) for p in conn.ib.positions() if p.account==account and p.contract.conId==cid)
         view = project(self.path,account,cid,conn.ib.client.clientId,groups,trades,conn.ib.fills(),total,
                        baseline_records=checkpoint['baseline'] if checkpoint else (position_boundary or {}).get('baseline', ()),
-                       archived_refs=archived_refs, predecessor=predecessor)
+                       archived_refs=archived_refs, predecessor=predecessor, stock_boundary=stock_boundary)
         view['recovery_refs'] = recovery_refs
         if checkpoint:
             view.update(flat_checkpoint=checkpoint['request_id'], historical_unresolved_refs=checkpoint['references'])
@@ -338,7 +338,13 @@ class PaperChart:
                 self.save_group(account,cid,group)
         result = dict(paper=account.startswith('DU'), account_mode='paper' if account.startswith('DU') else 'live', enabled=conn.readonly is False, position=float(position.position) if position else 0,
                       active=False, known=True, orders=[], entry=0, tp=0, sl=0, side=1, status='idle', group_id=self.group_id or '', group_choices=self.group_choices(account,cid))
-        attribution_view=self.group_projection(conn,account,cid)
+        stock_holding = position is not None and position.position != 0 and position.contract.secType == 'STK'
+        attribution_view = self.group_projection(conn, account, cid, stock_boundary=stock_holding)
+        settled_orders = attribution_view.pop('settled_orders', None) if attribution_view else None
+        if settled_orders:
+            from api.services.chart_stock_opening import recover as recover_stock_opening
+            if recover_stock_opening(self, conn, account, position, settled_orders):
+                return self.state(conn, cid)
         if attribution_view is not None:
             result['account_position']=result['position']
             result['position']=attribution_view['positions'].get((group or {}).get('ref'),0)
@@ -635,6 +641,8 @@ class PaperChart:
         if attribution_view is not None and result['position']:
             result['entry']=attribution_view['entry_basis'].get(group['ref'],0) if attribution_view['known'] else 0
             result['entry_source']='group_executions' if attribution_view['known'] else 'unknown'
+            if group.get('stock_opening_orders') and attribution_view['known']:
+                result['entry_source'] = 'group_executions' if any(r['filled'] for r in rows) else 'broker_average_cost'
         result['be_applied']=bool(result['position'] and result['entry']>0 and result['sl']>0 and result['side']*(result['sl']-result['entry'])>0)
         result['rejected']=any(r['status']=='Inactive' and '_retired_' not in r['role'] for r in rows)
         result['protection'] = self.protection_progress(rows, result['position'], group.get('lots') or group.get('stock_brackets'))
@@ -928,6 +936,8 @@ class PaperChart:
                 result['sl_projection'] = dict(known=known, realized=0.0, targets=targets)
         from api.services.chart_position_recovery import checkpoint as position_checkpoint
         boundary = position_checkpoint(self, account, cid)
+        if group.get('stock_opening_orders'):
+            result['position_history_retained'] = True
         if boundary:
             from api.services.chart_flat_recovery import active_old_order
             result['position_history_retained'] = True
