@@ -9,6 +9,9 @@ from types import SimpleNamespace
 from core.execution_evidence import groups as execution_groups
 
 
+BALANCE_MISMATCH = 'Account total does not reconcile with attributed groups'
+
+
 def migrate(path):
     """Additive migration; keep a consistent pre-migration SQLite backup.
 
@@ -240,7 +243,7 @@ def _native_exits_confirmed(group, current):
     return True
 
 
-def project(path, account, cid, client, groups, trades, fills, account_position, *, baseline_records=(), archived_refs=(), predecessor=None):
+def project(path, account, cid, client, groups, trades, fills, account_position, *, baseline_records=(), archived_refs=(), predecessor=None, stock_boundary=False):
     """Return quantities only from exact, nonconflicting executions.
 
     Every observed payload is retained. Duplicate callbacks are harmless;
@@ -263,9 +266,23 @@ def project(path, account, cid, client, groups, trades, fills, account_position,
         if len(positions)!=len(groups):conflict('Duplicate group reference')
         flat_perms = set()
         resolved_balance_errors = set()
+        stock_openings = {g['ref']:g for g in groups if g.get('stock_opening_orders')}
+        for g in stock_openings.values():
+            # This balance comes from broker position snapshots, not a fill.
+            positions[g['ref']] = g['origin_position']
+            for t in trades:
+                if t.order.account != account or t.contract.conId != cid:
+                    continue
+                perm = str(t.order.permId or t.orderStatus.permId)
+                prior = g['stock_opening_orders'].get(perm)
+                if prior:
+                    cancelled = ('Cancelled', 'ApiCancelled')
+                    same_status = t.orderStatus.status == prior[3] or (prior[3] in cancelled and t.orderStatus.status in cancelled)
+                    if t.order.orderRef != prior[0] or not same_status or t.orderStatus.filled != prior[4]:
+                        errors.append('Historical order changed after the stock position snapshot')
         for g in groups:
             ref=g['ref']
-            if ref in archived_refs:
+            if ref in archived_refs and ref not in stock_openings:
                 from core.archived_order_group import proven_flat
                 if proven_flat(db, account, cid, client, g, groups, trades, fills):
                     flat_perms.update(g['perms'].values())
@@ -274,7 +291,7 @@ def project(path, account, cid, client, groups, trades, fills, account_position,
                     resolved_balance_errors.update(('Execution sequence over-exits group: '+ref, 'Group over-exit: '+ref))
                     continue
             if len(set(g['ids'].values()))!=len(g['ids']):conflict('Duplicate order identity within group: '+ref)
-            if g.get('origin_position') and not g.get('native_opening'):conflict('Legacy opening balance lacks execution ownership: '+ref)
+            if g.get('origin_position') and not g.get('native_opening') and ref not in stock_openings:conflict('Legacy opening balance lacks execution ownership: '+ref)
             for role,oid in g['ids'].items():
                 perm=g.get('perms',{}).get(role)
                 # API order IDs can be reused after reconnect/reset. Once saved,
@@ -379,7 +396,11 @@ def project(path, account, cid, client, groups, trades, fills, account_position,
             if not _complete_fill_evidence(t, qty):
                 errors.append('Order fill evidence incomplete: '+str(perm))
         for g in groups:
-            held=cost=0.0
+            held = 0.0
+            cost = 0.0
+            if g['ref'] in stock_openings:
+                held = abs(g['origin_position'])
+                cost = held * g['origin_entry']
             for _,_,ref,action,qty,price in sorted(events):
                 if ref!=g['ref']:continue
                 if action==('BUY' if g['side']==1 else 'SELL'):
@@ -400,10 +421,28 @@ def project(path, account, cid, client, groups, trades, fills, account_position,
                                                 'Execution sequence over-exits group: '+ref,
                                                 'Group over-exit: '+ref))
         if not math.isfinite(account_position) or abs(sum(positions.values())-account_position)>1e-8:
-            errors.append('Account total does not reconcile with attributed groups')
+            errors.append(BALANCE_MISMATCH)
         errors += [r[0] for r in db.execute('SELECT detail FROM group_ledger_conflicts WHERE account=? AND con_id=?',(account,cid)) if r[0] not in resolved_balance_errors]
         if predecessor:
             db.rollback()  # A candidate must never leave speculative conflicts or ownership records.
-    return dict(known=not errors,positions=positions,account_position=account_position,errors=sorted(set(errors)),owned_perms=sorted(owners),entry_basis=basis,
+    view = dict(known=not errors,positions=positions,account_position=account_position,errors=sorted(set(errors)),owned_perms=sorted(owners),entry_basis=basis,
                 recovered_terminal_perms=sorted(t.order.permId or t.orderStatus.permId for t in recovered),
                 observed_order_count=observed_order_count,observed_execution_count=observed_execution_count)
+    if stock_boundary and set(errors) == {BALANCE_MISMATCH} and not any(positions.values()):
+        view['settled_orders'] = _settled_orders(groups, current)
+    return view
+
+
+def _settled_orders(groups, trades_by_perm):
+    receipt = {}
+    for group in groups:
+        if not group['ids'] or group['ids'].keys() != group.get('perms', {}).keys():
+            return {}
+        for role, oid in group['ids'].items():
+            perm = group['perms'][role]
+            trade = trades_by_perm.get(perm)
+            if (not trade or str(perm) in receipt or trade.order.orderId not in (0, oid)
+                    or trade.orderStatus.status not in ('Filled','Cancelled','ApiCancelled')):
+                return {}
+            receipt[str(perm)] = [group['ref'], role, oid, trade.orderStatus.status, trade.orderStatus.filled]
+    return receipt
