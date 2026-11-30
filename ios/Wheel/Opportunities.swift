@@ -480,8 +480,14 @@ final class OpportunityBook {
                 ? TradingMath.priceDirection(previous: previous?.quote?.mid, current: row.quote?.mid) : 0
             row.updated = Date()
             row.entryTIF = "DAY"
+            row.optionSession = "RTH"
             if previous?.quote != nil, let latest = rows[key] {
-                if latest.quote?.id == row.quote?.id { row.entryTIF = latest.entryTIF }
+                if latest.quote?.id == row.quote?.id {
+                    row.entryTIF = latest.entryTIF
+                    if store.portfolio?.connection?.extended_option_symbols?.contains(row.ticker) == true {
+                        row.optionSession = latest.optionSession
+                    }
+                }
                 if type != "CALL" {
                     row.quantity = latest.quantity
                 } else if latest.staged || latest.manualQuantity {
@@ -501,6 +507,7 @@ final class OpportunityBook {
             if let order = activeEntry(row, orders: store.orders) {
                 row.staged = true
                 row.entryTIF = order.tif ?? "DAY"
+                row.optionSession = order.option_session ?? "RTH"
             }
             if row.staged { row.followMarketPrice() }
             row.error = nil
@@ -581,14 +588,19 @@ final class OpportunityBook {
         if let order = activeEntry(row, orders: store.orders) {
             rows[row.id]?.staged = true
             rows[row.id]?.entryTIF = order.tif ?? "DAY"
+            rows[row.id]?.optionSession = order.option_session ?? "RTH"
             rows[row.id]?.followMarketPrice()
             return false
         }
         guard row.canStage, let current = rows[row.id], current.canStage,
-              current.quote?.id == row.quote?.id, current.price == row.price, current.quantity == row.quantity, current.entryTIF == row.entryTIF,
+              current.quote?.id == row.quote?.id, current.price == row.price, current.quantity == row.quantity, current.entryTIF == row.entryTIF, current.optionSession == row.optionSession,
               let quote = row.quote, let price = TradeRules.price(row.price) else { return false }
+        if row.optionSession == "EXTENDED", store.portfolio?.connection?.extended_option_symbols?.contains(row.ticker) != true {
+            store.trading.message = "Verify the Paper connection and review trading hours."
+            return false
+        }
         let token = generation
-        let result = await store.trading.write("api/options/order", body: ["ticker": row.ticker, "action": "SELL", "option_type": row.type, "strike": quote.strike, "expiration": quote.expiration, "quantity": row.quantity, "premium": price, "tif": row.entryTIF], store: store)
+        let result = await store.trading.write("api/options/order", body: ["ticker": row.ticker, "action": "SELL", "option_type": row.type, "strike": quote.strike, "expiration": quote.expiration, "quantity": row.quantity, "premium": price, "tif": row.entryTIF, "option_session": row.optionSession], store: store)
         if result && token == generation && rows[row.id]?.quote?.id == quote.id {
             rows[row.id]?.staged = true
             rows[row.id]?.followMarketPrice()
@@ -610,9 +622,12 @@ final class OpportunityBook {
             var row = current
             let active = activeEntry(row, orders: orders)
             row.staged = active != nil
-            if row.staged || current.staged { row.entryTIF = active?.tif ?? "DAY" }
+            if row.staged || current.staged {
+                row.entryTIF = active?.tif ?? "DAY"
+                row.optionSession = active?.option_session ?? "RTH"
+            }
             if row.staged { row.followMarketPrice() }
-            if row.entryTIF != current.entryTIF || row.staged != current.staged || row.manualPrice != current.manualPrice || row.price != current.price {
+            if row.entryTIF != current.entryTIF || row.optionSession != current.optionSession || row.staged != current.staged || row.manualPrice != current.manualPrice || row.price != current.price {
                 rows[rowKey] = row
             }
         }
@@ -626,6 +641,7 @@ final class OpportunityBook {
                 let active = activeEntry(row, orders: remaining.filter { $0.id != order.id })
                 rows[rowKey]?.staged = active != nil
                 rows[rowKey]?.entryTIF = active?.tif ?? "DAY"
+                rows[rowKey]?.optionSession = active?.option_session ?? "RTH"
             }
         }
     }
@@ -635,7 +651,7 @@ final class OpportunityBook {
             guard let current = rows[snapshot.id] else { return false }
             return !unselected.contains(current.id) && current.canStage && current.quote?.id == snapshot.quote?.id
                 && current.price == snapshot.price && current.quantity == snapshot.quantity
-                && current.entryTIF == snapshot.entryTIF && activeEntry(current, orders: store.orders) == nil
+                && current.entryTIF == snapshot.entryTIF && current.optionSession == snapshot.optionSession && activeEntry(current, orders: store.orders) == nil
         }) else { return }
         guard hasCoverage(snapshots, store: store) else {
             store.trading.message = "Selected calls exceed the available share coverage."
@@ -671,6 +687,7 @@ struct OpportunityRow: Identifiable {
     var quantity = 1
     var manualQuantity = false
     var entryTIF = "DAY"
+    var optionSession = "RTH"
     var price = ""
     var manualPrice = false
     var error: String?
@@ -1203,6 +1220,15 @@ struct OpportunityDetail: View {
                         EntryMarginRow(ticker: ticker, expiration: quote.expiration, strike: quote.strike, quantity: row.quantity, price: row.price)
                     }
                     LabeledContent("Annualized premium estimate", value: money(row.total.flatMap { TradingMath.annualized(premium: $0, expiration: quote.expiration) }))
+                    if store.portfolio?.connection?.extended_option_symbols?.contains(row.ticker) == true {
+                        Picker("Trading hours", selection: Binding(get: { row.optionSession }, set: { choice in
+                            guard book.rows[key]?.quote?.id == quote.id else { return }
+                            book.rows[key]?.optionSession = choice
+                        })) {
+                            Text("RTH Only").tag("RTH")
+                            Text("Extended Hours").tag("EXTENDED")
+                        }.disabled(row.staged || book.batchRunning || store.trading.busy)
+                    }
                     Picker("Time in force", selection: Binding(get: { row.entryTIF }, set: { choice in
                         guard book.rows[key]?.quote?.id == quote.id else { return }
                         book.rows[key]?.entryTIF = choice

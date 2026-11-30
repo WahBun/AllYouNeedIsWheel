@@ -115,7 +115,7 @@ extension Order {
         case chart_tif_ref, chart_tif_group_id, client_id
         case gross_pnl, net_pnl, round_trip_commission, contract_multiplier, currency
         case id, ticker, symbol, action, order_type, option_type, strike, expiration, premium, quantity, status
-        case tif, intent, external_ib, ib_status, executed, ib_order_id, perm_id, amendment_pending, error_message, isRollover, filled, avg_fill_price, fill_time, fill_action, commission, commission_currency, realized_pnl
+        case tif, option_session, intent, external_ib, ib_status, executed, ib_order_id, perm_id, amendment_pending, error_message, isRollover, filled, avg_fill_price, fill_time, fill_action, commission, commission_currency, realized_pnl
     }
 
     init(from decoder: Decoder) throws {
@@ -148,6 +148,7 @@ extension Order {
         premium = try values.decodeIfPresent(Double.self, forKey: .premium)
         quantity = try values.decodeIfPresent(Double.self, forKey: .quantity)
         tif = try values.decodeIfPresent(String.self, forKey: .tif)
+        option_session = try values.decodeIfPresent(String.self, forKey: .option_session)
         intent = try values.decodeIfPresent(String.self, forKey: .intent)
         con_id = try brokerID(.con_id)
         chart_remainder_ref = try values.decodeIfPresent(String.self, forKey: .chart_remainder_ref)
@@ -827,7 +828,8 @@ final class TradingSession {
 
     func executeStaged(_ order: Order, store: WheelStore) async -> Bool {
         guard TradeRules.editable(order), let id = order.id.local else { return false }
-        let body = TradeRules.stagedEntryTIFEditable(order) ? ["expected_tif": order.tif ?? "DAY"] : [:]
+        var body = TradeRules.stagedEntryTIFEditable(order) ? ["expected_tif": order.tif ?? "DAY"] : [:]
+        if order.option_session == "EXTENDED" { body["expected_option_session"] = "EXTENDED" }
         return await write("api/options/execute/\(id)", body: body, store: store)
     }
 
@@ -1055,6 +1057,9 @@ struct OrderDetail: View {
                             Toggle("Confirm OVT without TP/SL", isOn: $confirmChartOVT)
                         }
                     } else { LabeledContent("Time in force", value: order.timingLabel) }
+                    if let session = order.option_session, store.portfolio?.connection?.mode == "paper" {
+                        LabeledContent("Trading hours", value: session == "EXTENDED" ? "Extended Hours" : "RTH Only")
+                    }
                     LabeledContent("Status", value: localizedLabel(order.ib_status ?? order.status, locale: locale))
                     if let id = order.ib_order_id { LabeledContent("IB order ID", value: String(id)) }
                     if let id = order.perm_id { LabeledContent("Permanent ID", value: String(id)) }

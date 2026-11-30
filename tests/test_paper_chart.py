@@ -1310,6 +1310,21 @@ class OptionProtectedLotTests(unittest.TestCase):
         self.assertEqual((order.account, order.orderType, order.tif), ('DU_TEST', 'LMT', 'GTC'))
         self.assertFalse(order.outsideRth)
 
+    def test_paper_extended_standalone_uses_the_selected_tif(self):
+        self.contract.symbol = self.contract.tradingClass = 'NVDA'
+        _, result = self.submit(quantity=1, tp=None, sl=None, tif='DAY', option_session='EXTENDED')
+        self.assertTrue(result['success'], result)
+        contract, order = self.conn.ib.placeOrder.call_args.args
+        self.assertEqual((contract.exchange, order.tif, order.outsideRth), ('SMART', 'DAY', True))
+
+    def test_unverified_option_or_attached_protection_cannot_opt_in(self):
+        for ticker, tp in [('TSLL', None), ('NVDA', 12)]:
+            with self.subTest(ticker=ticker, tp=tp):
+                self.contract.symbol = self.contract.tradingClass = ticker
+                _, result = self.submit(quantity=1, tp=tp, sl=None, option_session='EXTENDED')
+                self.assertFalse(result['success'], result)
+                self.conn.ib.placeOrder.assert_not_called()
+
     def test_option_rejects_live_account(self):
         self.conn.account_id = 'U_TEST'
         self.conn.ib.managedAccounts.return_value = ['U_TEST']

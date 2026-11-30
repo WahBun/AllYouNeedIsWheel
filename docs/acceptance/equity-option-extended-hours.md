@@ -4,7 +4,7 @@ This draft covers standard US single-stock and ETF options. Start with one NVDA 
 
 ## Exchange-eligible contracts
 
-The [candidate table](equity-option-session-candidates.csv) records all 24 single-stock and five ETF underlyings eligible for C1 premarket trading in the November 28, 2026 reference file. The 24 stocks also qualify for Curb. The five ETFs (GLD, IWM, QQQ, SPY and XLF) have no separate C1 Curb session. Each row tracks IBKR Paper routing, fills and order management independently. All broker results are pending.
+The [candidate table](equity-option-session-candidates.csv) records all 24 single-stock and five ETF underlyings eligible for C1 premarket trading in the November 28, 2026 reference file. The 24 stocks also qualify for Curb. The five ETFs (GLD, IWM, QQQ, SPY and XLF) have no separate C1 Curb session. Each row tracks IBKR Paper routing, fills and order management independently. The NVDA premarket routing and order-management results are recorded below. The other 28 candidates await their own Paper checks.
 
 To refresh the table, download **Underlying (CSV) → Cboe Options**. Select standard Equity and ETF rows with either **GTH Eligible** or **Curb Eligible** set to Yes, preserving both flags separately. Exclude the exchange test symbols NTEST, PTEST and ZBZX. Index options follow their own schedule. Use the current reference file when preparing a test. TQQQ, TSLL, QQQM, QLD and UPRO have both flags set to No in this snapshot. [Cboe reference data](https://www.cboe.com/markets/us/options/market-statistics/reference-data) · [Eligibility field definitions](https://www.cboe.com/document/tech-spec/content/technical-specifications/equity-options-extended-trading-hours-faq/designated-option-symbol-listoption-classes-for-gth)
 
@@ -12,10 +12,10 @@ To refresh the table, download **Underlying (CSV) → Cboe Options**. Select sta
 
 | Entry point | Offline result |
 | --- | --- |
-| Superchart standalone NVDA limit entry | Choosing GTC produces a SMART option order with `tif=GTC` and `outsideRth=False`. |
-| iPhone Trade → Orders, new covered call or cash-secured put | Each contract defaults to DAY. Trade keeps a selected GTC through quote refresh and staging. Orders can save a different TIF before submission. Execute uses the saved TIF with `outsideRth=False`. |
+| Superchart standalone NVDA limit entry | DAY and RTH Only are the defaults. A verified Paper NVDA standalone limit also offers Extended Hours independently of DAY/GTC. |
+| iPhone Trade → Orders, new covered call or cash-secured put | Each contract defaults to DAY. Trade keeps a selected GTC through quote refresh and staging. Orders can save a different TIF before submission. Orders displays the staged trading hours and Execute uses the saved TIF. Only eligible, explicitly selected Paper entries set `outsideRth=True`. |
 
-The staged-order check exercises the service and its real order builder behind the native screen. Changing the TIF of an **already working** chart order uses another path. Preserve those edits when adding a session choice. The proposed ticket keeps DAY/GTC independent of a per-order extended-hours opt-in, with regular hours as the default.
+The staged-order check exercises the service and its real order builder behind the native screen. Changing the TIF of an **already working** chart order uses another path. Preserve those edits when adding a session choice. Older drafts keep regular hours. Extended drafts require the client to confirm the stored session before execution.
 
 ## Broker session check
 
@@ -31,3 +31,14 @@ Update only the candidate and session covered by the observed broker evidence. I
 ## Wheel acceptance after broker verification
 
 Exercise both the web chart ticket and native iPhone Trade → Orders. For each verified route, check a new standalone limit with and without the opt-in, and both DAY and GTC. Read the working order from the other client. A price, quantity or TIF-only edit must preserve the broker-confirmed session and concurrent changes to untouched fields. Cancel only the remaining quantity on the same order. Include an ineligible option such as TSLL as a regular-hours control, and an existing order created before the change. Repeat broker writes only within the approved Paper scope.
+
+## November 30, 2026 · NVDA premarket result
+
+Paper SMART NVDA January 15, 2027 150 Call (conId 728892958, standard USD ×100). Times below are New York time.
+
+- At 07:30 the direct Paper API acknowledged a one-contract GTC buy at 10.20 with outside-hours enabled, an amendment to 10.21 and cancellation. There was no fill.
+- At 09:00:35 the isolated Wheel web Superchart submitted a new one-contract buy limit at the displayed bid of 11.55 with GTC and Extended Hours selected. An independent Paper read confirmed Submitted, SMART and the outside-hours flag.
+- At 09:02:17 the iPhone simulator rendered the real order in Orders and exercised the order-management method used by Save changes to amend the limit to 11.56. IB returned the same permanent ID, quantity, GTC and outside-hours flag.
+- At 09:02:33 the web chart canceled the remaining contract. Completed orders reported Cancelled. Independent open-order, execution and position queries confirmed zero working quantity, zero fills and a flat position for this series.
+
+The simulator used a test-only transport to reach the isolated Pro backend. This verifies the native order-management path. A physical iPhone tap-through, a premarket fill, Curb execution and Live routing remain unverified.

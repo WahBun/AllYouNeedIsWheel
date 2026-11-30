@@ -82,6 +82,31 @@ class LiveTradeStagingTests(unittest.TestCase):
                 self.assertEqual(self.client.put(url, json=dict(expected_tif=revised, tif=initial), headers=self.headers).status_code, 409)
                 self.assertEqual(self.conn.place_calls, before + 1)
 
+    def test_extended_option_draft_requires_paper_and_explicit_execution_terms(self):
+        from core.connection import IBConnection
+        payload = valid_order(ticker='NVDA', option_session='EXTENDED', tif='GTC')
+        self.assertEqual(self.client.post('/api/options/order', json=payload, headers=self.headers).status_code, 400)
+        self.conn.account_id = 'DU_TEST'
+        self.conn._order_account = lambda: self.conn.account_id
+        self.conn.port = 4002
+        self.conn.ib.managedAccounts.return_value = ['DU_TEST']
+        self.service.config = dict(account_id='DU_TEST', port=4002, readonly=False)
+        portfolio.portfolio_service.config['account_id'] = 'DU_TEST'
+        staged = self.client.post('/api/options/order', json=payload, headers=self.headers)
+        self.assertEqual(staged.status_code, 201, staged.json)
+        oid = staged.json['order_id']
+        self.assertEqual(self.db.get_order(oid)['option_session'], 'EXTENDED')
+        execute = f'/api/options/execute/{oid}'
+        self.assertEqual(self.client.post(execute, json={'expected_tif':'GTC'}, headers=self.headers).status_code, 409)
+        self.assertEqual(self.db.get_order(oid)['status'], 'pending')
+        self.assertEqual(self.conn.place_calls, 0)
+        with patch.object(self.conn, 'create_order', IBConnection.create_order.__get__(self.conn)), \
+             patch.object(self.conn, 'place_order', wraps=self.conn.place_order) as place:
+            sent = self.client.post(execute, json={'expected_tif':'GTC', 'expected_option_session':'EXTENDED'}, headers=self.headers)
+            self.assertEqual(sent.status_code, 200, sent.json)
+            contract, order = place.call_args.args
+            self.assertEqual((contract.exchange, order.tif, order.outsideRth), ('SMART', 'GTC', True))
+
     def test_staging_gtc_executes_the_same_gtc_without_a_draft_edit(self):
         staged = self.client.post('/api/options/order', json=valid_order(tif='GTC'), headers=self.headers)
         self.assertEqual(staged.status_code, 201, staged.json)

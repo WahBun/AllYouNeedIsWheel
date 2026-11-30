@@ -321,12 +321,16 @@ def execute_order(order_id):
         body = request.get_json(silent=True) if request.is_json and request.data else {}
         if not isinstance(body, dict):
             return jsonify(error='Invalid execution request.'), 400
+        expected = {}
         if 'expected_tif' in body:
             if body['expected_tif'] not in ('DAY', 'GTC'):
                 return jsonify(error='Expected time in force must be DAY or GTC.'), 400
-            response, status_code = options_service.execute_order(order_id, db, expected_entry_tif=body['expected_tif'])
-        else:
-            response, status_code = options_service.execute_order(order_id, db)
+            expected['expected_entry_tif'] = body['expected_tif']
+        if 'expected_option_session' in body:
+            if body['expected_option_session'] not in ('RTH', 'EXTENDED'):
+                return jsonify(error='Unknown option trading hours.'), 400
+            expected['expected_option_session'] = body['expected_option_session']
+        response, status_code = options_service.execute_order(order_id, db, **expected)
         
         # Return the response from the service
         return jsonify(response), status_code

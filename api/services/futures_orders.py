@@ -139,6 +139,8 @@ def futures_orders(conn, completed=False, db_path=None, status_snapshot=None):
             filled=filled,avg_fill_price=average or None,
             fill_time=max(f.time for f in fills).isoformat() if fills else None,fill_action=o.action,
             order_type=o.orderType,currency=c.currency,contract_multiplier='1' if c.secType == 'STK' else c.multiplier)
+        if c.secType == 'OPT' and o.orderType == 'LMT':
+            result[identity]['option_session'] = 'EXTENDED' if getattr(o, 'outsideRth', False) else 'RTH'
         metadata = IBConnection._fill_metadata(fills, filled)
         result[identity].update(metadata)
         ref = o.orderRef
