@@ -22,10 +22,15 @@ async function replay(browser, host, seed) {
   page.setDefaultTimeout(10000);
   const failures = [], requests = [];
   const needsOlderPage = !seed.some(b => b.time <= first);
+  const older = {...bars[0], time: bars[0].time - 86400};
+  let expanded = false, releaseExpanded;
+  const expandedHistory = new Promise(resolve => {releaseExpanded = resolve});
   let release;
   const hold = new Promise(resolve => {release = resolve});
   try {
     page.on('pageerror', e => failures.push(e.message));
+    // Control when the short active-pane snapshot overtakes the older page.
+    if (seed === bars) await page.addInitScript(() => {window.EventSource = undefined});
     await page.addInitScript(() => localStorage.setItem('wheel.chart-layout', JSON.stringify({
       count: 4, active: 3, syncVersion: 1, links: {symbol: true},
       panes: [1, 15, 60, 5].map(interval => ({cid: 7, interval, session: 'rth'})),
@@ -38,13 +43,18 @@ async function replay(browser, host, seed) {
       const u = new URL(route.request().url());
       if (u.searchParams.get('interval') !== '60') return route.continue();
       await route.fulfill({json: {con_id: 7, generation: 'fixture', account_epoch: 'mock-epoch',
-        security_type: 'STK', symbol: 'QQQ', interval: 60, session: 'rth', bars: snapshot}});
+        security_type: 'STK', symbol: 'QQQ', interval: 60, session: 'rth',
+        bars: expanded ? [...snapshot.slice(0, -1), {...snapshot.at(-1), close: 102}] : snapshot}});
     });
     await page.route('**/stock-chart-history/7?**', async route => {
       const u = new URL(route.request().url());
       if (u.searchParams.get('interval') !== '60') return route.continue();
       const recent = u.searchParams.has('recent');
       requests.push({recent, before: Number(u.searchParams.get('before'))});
+      if (expanded && !recent) {
+        await expandedHistory;
+        return route.fulfill({json: {bars: [older]}});
+      }
       if (!recent) await hold;
       await route.fulfill({json: {bars: recent ? seed : bars}});
     });
@@ -88,8 +98,25 @@ async function replay(browser, host, seed) {
       assert.equal(await box.locator('[data-handle]').count(), 8);
       assert.equal(requests.filter(r => !r.recent).length, 1);
     } else assert.equal(requests.filter(r => !r.recent).length, 0);
+    if (seed === bars) {
+      expanded = true;
+      await frame.locator('[data-pane-maximize]').evaluate(button => button.click());
+      await page.waitForSelector('#chart-grid.pane-maximized');
+      await frame.waitForFunction(() => previous.at(-1).close === 102);
+      releaseExpanded();
+      await frame.waitForFunction(t => previous[0].time === t, older.time);
+      const expectedTimes = [older, ...bars].map(b => b.time);
+      const times = () => frame.evaluate(() => previous.map(b => b.time));
+      assert.deepEqual(await times(), expectedTimes, 'Maximized pane must retain every paged candle');
+      await frame.locator('[data-pane-maximize]').evaluate(button => button.click());
+      await page.waitForSelector('#chart-grid:not(.pane-maximized)');
+      assert.deepEqual(await times(), expectedTimes);
+      const restored = await geometry();
+      assert.ok(Math.abs(restored.width - warm.width) < 1, 'Restored drawing width must match');
+    }
     assert.deepEqual(failures, []);
   } finally {
+    releaseExpanded();
     release();
     await page.close();
   }
@@ -105,6 +132,6 @@ async function assertEventually(predicate) {
   try {
     for (const seed of [[], bars.slice(-16, -14), bars]) await replay(browser, host, seed);
     assert.equal(host.metrics.posts, 0);
-    console.log('PASS four-pane hourly rectangle: empty, short and complete seed, both anchor orders, gap interpolation, handles and no writes');
+    console.log('PASS hourly rectangles: history loading, maximize/restore with a short refresh, anchor geometry and zero writes');
   } finally {await browser.close(); await host.close();}
 })().catch(e => {console.error(e); process.exitCode = 1});
