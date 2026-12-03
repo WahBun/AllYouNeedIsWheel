@@ -174,6 +174,11 @@ const chartLayout=window.installChartLayout({frame,api,onReady:()=>sync(),onPlus
   if(busy||switchingChart||document.querySelector('dialog[open]'))return false;
   cancelMarketReads();frame.contentWindow.removeEventListener('focus',resumeMarket);marketStream.stop();generation++;marketReadError='';quoteConfigKey='';
   frame=nextFrame;cid=target.cid;interval=target.interval;session=target.session;packet={...seed.packet,display_last:null};display=structuredClone(target.display);
+  // The pane already owns its paged candles. Carry them into the active cache
+  // before a short market snapshot or an older history page can arrive.
+  if(packet.account_epoch===epoch&&packet.con_id===cid&&packet.interval===interval&&packet.session===session){
+   packet=mergeHistory({...packet,mode:'snapshot'});
+  }
   groupID=savedGroup(cid);state={};received=0;entry=0;resetNewQuantity();
   emaFrames=seed.ema||{};emaContext=emaKey();volatilityData=seed.volatility;volatilityKey=volatilityContext();
   executionContext='';chartExecutions=[];packetReceived=Date.now();lastFallback=Date.now();
