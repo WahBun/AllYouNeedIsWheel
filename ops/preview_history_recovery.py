@@ -1,5 +1,5 @@
 """Preview-only replay of an IB Gateway history timeout using captured IBKR Last bars.
-No upstream network access, broker client, subscriptions, account data or writes.
+Default replay is offline. An optional Pro preview reads existing published candles only.
 """
 import argparse
 import json
@@ -65,17 +65,26 @@ def replay_timeout(cid):
     raise TimeoutError(f'Gateway history unavailable for {cid}')
 
 
-def create_preview(source, captures, *, read_gateway=replay_timeout):
+def create_preview(source, captures, *, read_gateway=replay_timeout, publication=None):
     data = {}
     for path in captures:
         cid, bars, windows = load_capture(path)
         if not bars or cid in data: raise ValueError('Empty or duplicate capture')
         data[cid] = bars, windows
     if not data: raise ValueError('No captures')
+    overlay = None
+    if publication:
+        if len(data) != 1: raise ValueError('Use one active chart capture for the live preview')
+        from ops.preview_published_chart import PublishedChart
+        cid, (bars, windows) = next(iter(data.items()))
+        overlay = PublishedChart(*publication, cid, *CONTRACTS[cid][:2], bars, windows)
     app = create_demo(source)
     @app.before_request
     def history_only():
         if request.method not in ('GET','HEAD'): abort(405)
+        if overlay:
+            result = overlay.handle()
+            if result is not None: return result
         path = request.path
         if path == '/': return redirect('/superchart?con_id='+str(next(iter(data)))+'&session=rth')
         if path == '/api/portfolio/bootstrap': return dict(positions=[],summary={},connection=dict(mode='demo', account_epoch=EPOCH))
@@ -113,6 +122,16 @@ def create_preview(source, captures, *, read_gateway=replay_timeout):
             options = ''.join(f'<option value="{k}" {"selected" if k==cid else ""}>{CONTRACTS[k][0]}</option>' for k in data)
             controls = (f'<span style="color:var(--accent)" title="IBKR Last historical snapshot">Read only · {stamp}</span>'
                         f"""<select aria-label="Historical instrument" onchange="location.search='?con_id='+this.value+'&amp;session=rth'">{options}</select>""")
+            if overlay:
+                controls = '<span id="preview-trade-status">Read only · Waiting for Live trades</span>'
+                html = html.replace('window.EventSource=undefined;', '')
+                html = html.replace('</body>', """<script>(()=>{const label=document.getElementById('preview-trade-status');
+                    async function show(){try{const r=await fetch('/preview-feed-state',{cache:'no-store'});
+                    if(!r.ok)throw Error();label.textContent='Read only · '+(await r.json()).text;}
+                    catch{label.textContent='Read only · Feed unavailable';}}
+                    show();setInterval(show,1000);})();</script></body>""",1)
+                a=html.index('<span style="white-space:nowrap;color:var(--accent)">Demo')
+                b=html.index('<span hidden id="connection">',a)
             html = html[:a] + controls + html[b:]
             html = html.replace('<head>', """<head><script>try{if(!localStorage.getItem('wheel.chart-layout'))
                 localStorage.setItem('wheel.chart-layout',JSON.stringify({count:4,active:0,syncVersion:1,links:{symbol:true,session:true}}))}
@@ -124,5 +143,9 @@ def create_preview(source, captures, *, read_gateway=replay_timeout):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--source',type=Path,default=ROOT)
-    p.add_argument('--port',type=int,default=8776);p.add_argument('captures',type=Path,nargs='+');a=p.parse_args()
-    create_preview(a.source,a.captures).run(host='127.0.0.1',port=a.port,threaded=True,use_reloader=False,debug=False)
+    p.add_argument('--published-origin',help='Existing private Live Wheel HTTPS origin (one active instrument, read only)');p.add_argument('--port',type=int,default=8776);p.add_argument('captures',type=Path,nargs='+');a=p.parse_args()
+    publication=None
+    if a.published_origin:
+        from ops.preview_published_chart import verified_reader
+        publication=verified_reader(a.published_origin)
+    create_preview(a.source,a.captures,publication=publication).run(host='127.0.0.1',port=a.port,threaded=True,use_reloader=False,debug=False)
