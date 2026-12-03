@@ -178,6 +178,13 @@ class RthBackfill:
 
 def configured_reader():
     origin = os.environ.get('WHEEL_IBKR_HISTORY_ORIGIN')
+    source = os.environ.get('WHEEL_IBKR_HISTORY_SOURCE')
+    if source:
+        if source != 'ibkr-mcp' or origin:
+            logging.getLogger('autotrader.api').warning('Conflicting RTH history settings; using Gateway history')
+            return None
+        from api.services.chart_ibkr_mcp import IBKRConnectorHistory
+        return IBKRConnectorHistory()
     if not origin: return None
     try:
         return IBWebHistory(origin)
