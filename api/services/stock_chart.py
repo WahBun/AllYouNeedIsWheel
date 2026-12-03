@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from functools import lru_cache
 import pandas_market_calendars as calendars
 from api.services.chart_history_pressure import HistoryDeferred, read_history_now
+from api.services.chart_rth_backfill import RthBackfill, configured_reader, eligible as rth_backfill_eligible
 from api.services.chart_history_cache import MinuteHistoryCache
 from api.services.chart_last_gap import LastTradeGap
 from api.services.chart_timed_trades import ChartTrades
@@ -196,6 +197,7 @@ class StockChart:
         self.option_trade_listeners = set()
         self.last_trade_observers = {}
         self.initial_history = InitialChartHistory()
+        self.rth_reader = configured_reader()
         self.has_subscribers = lambda con_id: False
 
     def observe_alert_trade_times(self, wrapper):
@@ -270,6 +272,7 @@ class StockChart:
                 self.request_errors.clear()
 
     def stop_state(self, state):
+        if state.get('rth_backfill'): state['rth_backfill'].close()
         self.states.pop(state['con_id'], None)
         if self.active is state: self.active = None
         if state:
@@ -456,21 +459,28 @@ class StockChart:
                 if any(term in lowered for term in ('no market data permission', 'not subscribed', 'subscription required')):
                     permission_errors.append(str(message))
             pending_seed = None
+            independent_rth = (self.rth_reader and session == 'rth' and minutes in (1,5,15,60)
+                               and rth_backfill_eligible(contract) and str(conn.account_id).startswith('U')
+                               and isinstance(conn.ib.wrapper, Wrapper))
+            history_deferred = False
             option_intraday = background and option_bars and minutes <= 60
             if background:
                 try:
                     historical, permission_errors, other_history_errors, history_elapsed, history_requested = self.initial_history.read(conn, contract)
                 except ChartHistoryPending as pending:
-                    if not (option_intraday or (minutes <= 60 and cme_regular(contract) and isinstance(conn.ib.wrapper, Wrapper))):
+                    if not (option_intraday or independent_rth or
+                            (minutes <= 60 and cme_regular(contract) and isinstance(conn.ib.wrapper, Wrapper))):
                         raise
                     # Even when both initial history slots are occupied, this
                     # contract can receive trades and restore its closed minutes.
                     pending_seed = pending
+                    history_deferred = pending.wait is None
                     historical, history_elapsed, history_requested = [], 0, time.time()
                 except HistoryDeferred:
-                    if not option_intraday:
+                    if not (option_intraday or independent_rth):
                         self.next_request[con_id] = time.monotonic() + 15
                         raise
+                    history_deferred = True
                     historical, history_elapsed, history_requested = [], 0, time.time()
                 except ValueError as error:
                     self.next_request[con_id] = time.monotonic() + (15 if option_bars else 60)
@@ -497,7 +507,8 @@ class StockChart:
                 record_history_health(conn, con_id, 'timeout')
             timed_trades = isinstance(conn.ib.wrapper, Wrapper) and (
                 (contract.secType == 'STK' and contract.currency == 'USD') or cme_regular(contract))
-            live_only = not bars and (pending_seed is not None or history_timed_out) and not permission_errors and timed_trades
+            live_only = (not bars and not permission_errors and timed_trades and
+                         (pending_seed is not None or history_timed_out or (independent_rth and not other_history_errors)))
             option_without_history = option_intraday and not bars
             if not bars and not live_only and not option_without_history:
                 # Failed history must not monopolize the serialized account/order lane.
@@ -631,6 +642,13 @@ class StockChart:
                             listener(state)
                 cache = self.stock_minute_cache if contract.secType == 'STK' else self.minute_cache
                 trades = state['timed_trades'] = ChartTrades(state, publish_trades, cache)
+                if self.rth_reader and str(conn.account_id).startswith('U') and rth_backfill_eligible(contract) and not permission_errors:
+                    state['rth_backfill'] = RthBackfill(self.rth_reader, state,
+                        lambda: self.states.get(con_id) is state and chart_subscription_current(conn.ib,state), publish_trades)
+                    state['rth_history_checked'] = (bool(bars) or history_timed_out or history_deferred or
+                                                    (pending_seed is None and not other_history_errors))
+                    # A socket opened mid-minute cannot reconstruct that minute's opening prints.
+                    state['rth_partial_minute'] = int(time.time()) // 60 * 60
                 trades.remember_history(bars, history_requested)
                 if live_only:
                     if pending_seed is None:
@@ -878,6 +896,8 @@ class StockChart:
         output_bars = higher_bars
         if output_bars is None:
             bars = state['bars']
+            if session == 'rth' and minutes in (1,5,15,60) and state.get('rth_history_checked') and state.get('rth_backfill'):
+                bars = state['rth_backfill'].displayed(bars, now)
             cache = state.setdefault('aggregates', {})
             cache_key = (minutes, session, sessions)
             previous = cache.get(cache_key)
