@@ -7,6 +7,7 @@ notification runtime's last-price stream. Persistence belongs to its consumer.
 import asyncio
 import logging
 import math
+import sqlite3
 import time
 from datetime import datetime
 from ib_async import Stock, Future, Index
@@ -66,8 +67,10 @@ def rows(history):
 
 
 class MoonshineMonitor:
-    def __init__(self, enqueue):
+    def __init__(self, enqueue, load_saved=None):
         self.enqueue = enqueue
+        self.load_saved = load_saved
+        self.checked_saved = set()
         self.identity = None
         self.tasks = {}
         self.ready = {}
@@ -78,6 +81,7 @@ class MoonshineMonitor:
 
     def reset(self):
         for task in self.tasks.values(): task.cancel()
+        self.checked_saved.clear()
         self.tasks.clear(); self.ready.clear(); self.retry.clear(); self.contracts.clear()
         self.plans.clear(); self.cache_versions.clear()
         self.identity = None
@@ -124,7 +128,7 @@ class MoonshineMonitor:
             if symbol in self.tasks or now < self.retry.get(symbol, 0): continue
             self.retry[symbol] = now + 60
 
-            async def prepare(symbol=symbol, cutoff=windows[0][0] + 300):
+            async def prepare(symbol=symbol, cutoff=windows[0][0] + 300, end=windows[0][1]):
                 def current():
                     return (self.identity == identity and conn.is_connected() and conn.ib is identity[1]
                             and conn.ib.client is identity[2] and conn.account_id == identity[4])
@@ -145,6 +149,21 @@ class MoonshineMonitor:
                         if contract.symbol != symbol or contract.secType != SYMBOLS[symbol][0] or contract.currency != 'USD': return
                         if not current(): return
                         self.contracts[symbol] = contract
+                    if self.load_saved and symbol not in self.checked_saved:
+                        # Keep disk I/O off the IB loop. Never restore an unqualified contract.
+                        try:
+                            saved = await asyncio.to_thread(self.load_saved, scope, contract.conId, day, rules['version'])
+                        except (sqlite3.Error, ValueError, TypeError):
+                            # A failed optional restore must not block normal history setup.
+                            saved = None
+                        if not current() or not cutoff <= time.time() < end: return
+                        self.checked_saved.add(symbol)
+                        if saved and saved['basis'].get('source') == rules['ndx' if symbol == 'QQQ' else 'spx']:
+                            restored = dict(saved, symbol=symbol, label=contract.localSymbol or symbol,
+                                            start=cutoff, end=end, first_after_resume=True)
+                            self.publish(symbol, scope, restored)
+                            self.ready[symbol] = contract
+                            if saved['basis']['kind'] == 'intraday': return
                     # Reuse the visible chart's current minute cache when complete.
                     from api.services.stock_chart import stock_chart
                     state = stock_chart.states.get(contract.conId, {})

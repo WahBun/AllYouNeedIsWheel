@@ -256,6 +256,23 @@ class NotificationStore:
             db.execute('INSERT OR REPLACE INTO moonshine_rules VALUES (?,?)', (scope, json.dumps(updated)))
             return updated
 
+    def saved_moonshine(self, scope, cid, day, version):
+        """Return durable levels for this exact account, contract, session and rule revision."""
+        with self.connect() as db:
+            rows = db.execute("""SELECT t.target,t.price,t.hit,s.value,s.observed
+                FROM moonshine_targets t JOIN moonshine_seeds s USING(scope,cid,day)
+                JOIN moonshine_revisions r USING(scope,cid,day)
+                WHERE t.scope=? AND t.cid=? AND t.day=? AND r.version=? ORDER BY t.target""",
+                (scope, cid, day, version)).fetchall()
+            if version != self._moonshine_rules(db, scope)['version']: return None
+        if [r['target'] for r in rows] != list(range(4)): return None
+        basis = json.loads(rows[0]['value'])
+        if not isinstance(basis, dict) or basis.get('kind') not in ('daily', 'intraday'): return None
+        if any(not isinstance(r['price'], (int, float)) or not math.isfinite(r['price']) or r['price'] <= 0 for r in rows): return None
+        return dict(cid=cid, day=day, rules_version=version, basis=basis,
+                    observed_at=rows[0]['observed'], levels=[r['price'] for r in rows],
+                    hits=[bool(r['hit']) for r in rows])
+
     def moonshine_plan(self, scope, plan):
         """Seed historical touches silently; preserve fired identities on restart."""
         with self.connect() as db:
@@ -309,8 +326,11 @@ class NotificationStore:
             if not row or row['hit']: return False
             if not (price <= row['price'] if target % 2 else price >= row['price']): return False
             ident = f"moonshine:{scope}:{plan['cid']}:{plan['day']}:{target}"
+            body = f"{plan['label']} hit {row['price']:g} · Last {price:g}"
+            if plan.get('first_after_resume'):
+                body = f"{plan['label']} observed at or beyond {row['price']:g} after reconnect · Last {price:g}"
             self._event(db, ident, scope, 'price', f'{mode} · MoonShine · {NAMES[target]}',
-                        f"{plan['label']} hit {row['price']:g} · Last {price:g}", now, SOUNDS[target],
+                        body, now, SOUNDS[target],
                         target=(plan['cid'], plan['label']))
             db.execute('UPDATE moonshine_targets SET hit=1 WHERE scope=? AND cid=? AND day=? AND target=?', key)
         return True
