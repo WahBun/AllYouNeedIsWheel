@@ -52,7 +52,20 @@ def merged_minutes(gateway, captured, *, timeout):
     return [merged[t] for t in sorted(merged)]
 
 
-def create_preview(source, captures):
+def resolve_display_history(native_history, alternate, existing):
+    """The secondary reader is lazy. Only an actual timeout may select it."""
+    try:
+        return native_history(), 'Gateway'
+    except TimeoutError:
+        return merged_minutes(existing, alternate(), timeout=True), 'IBKR Last historical capture'
+
+
+def replay_timeout(cid):
+    # Reproduce the independent Gateway timeout offline, without querying the broker.
+    raise TimeoutError(f'Gateway history unavailable for {cid}')
+
+
+def create_preview(source, captures, *, read_gateway=replay_timeout):
     data = {}
     for path in captures:
         cid, bars, windows = load_capture(path)
@@ -76,12 +89,17 @@ def create_preview(source, captures):
             span = request.args.get('interval',5,type=int)
             if cid not in data or span not in INTERVALS or request.args.get('session','rth') != 'rth': abort(404)
             capture, windows = data[cid]
-            minutes = merged_minutes([], capture, timeout=True)
+            try:
+                minutes, history_source = resolve_display_history(lambda: read_gateway(cid), lambda: capture, [])
+            except PermissionError:
+                abort(403)
+            if not minutes:
+                return dict(error='No historical bars available'), 503
             bars = aggregate(minutes, span, windows)
             name, sec, ex = CONTRACTS[cid]
             return dict(symbol=name,local_symbol=name,security_type=sec,exchange=ex,currency='USD',
                         con_id=cid,interval=span,session='rth',bars=bars,account_epoch=EPOCH,
-                        mode='snapshot',history_expanded=True,history_source='IBKR Last historical capture',
+                        mode='snapshot',history_expanded=True,history_source=history_source,
                         as_of=minutes[-1]['time']+60, bid=None,ask=None,quote_expires_at=None)
     @app.after_request
     def label(res):
