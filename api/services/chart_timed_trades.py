@@ -18,7 +18,8 @@ class ChartTrades:
         self.state = state
         self.publish = publish
         # CME trade timestamps can lead the host clock by a fraction of a second.
-        self.max_clock_lead = 1 if cme_regular(state['contract']) else 0
+        self.cme = cme_regular(state['contract'])
+        self.max_clock_lead = 1 if self.cme else 0
         self.cache = cache
         self.cache_key = cache.key(state, minute=True) if cme_regular(state['contract']) else None
         self.cache_restore = None
@@ -30,6 +31,7 @@ class ChartTrades:
         self.seed_end = min(int(time.time()), self.seed + 60)
         self.last_primary = None
         self.primary_received = None
+        self.level1_since = self.level1_latest = None
         self.late = None
         self.late_timer = None
         self.complete_late = False
@@ -251,10 +253,25 @@ class ChartTrades:
         self.stop()
 
     def update_subscription(self, now):
-        # Only a native Last can establish backlog. An explicit subscription
-        # rejection is handled separately by the chart's IB error callback.
         if self.last_primary is None or self.primary_received != now:
+            # CME Last can be silent without reporting an error. Repeated
+            # live, sized Last-price updates are evidence of trading only.
+            # They never supply candle prices or exchange timestamps.
+            if (self.cme and self.request_id is None and now >= self.retry_after
+                    and (self.primary_received is None or now - self.primary_received >= self.BACKLOG_SECONDS)
+                    and self.state['ticker'].marketDataType == 1
+                    and 'Last' not in self.state.get('permission_errors', {})):
+                display = self.state.get('level1_last')
+                if display and 0 <= now - display[0] < self.BACKLOG_SECONDS:
+                    stamp = display[0]
+                    if self.level1_latest is None or stamp - self.level1_latest > self.BACKLOG_SECONDS:
+                        self.level1_since = stamp
+                    if self.level1_latest is None or stamp > self.level1_latest:
+                        self.level1_latest = stamp
+                        if stamp - self.level1_since >= self.BACKLOG_SECONDS:
+                            self.start()
             return
+        self.level1_since = self.level1_latest = None
         lag = now - self.last_primary
         if lag >= self.BACKLOG_SECONDS:
             self.healthy_since = None

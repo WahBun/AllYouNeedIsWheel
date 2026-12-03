@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from ib_async import BarData, Future, Stock, IB
 from api.services.chart_history_cache import MinuteHistoryCache
-from api.services.stock_chart import StockChart
+from api.services.stock_chart import StockChart, regular_sessions
 import test_stock_chart as fixtures
 
 
@@ -27,7 +27,8 @@ class StockTradeTests(TestCase):
         self.conn.ib.client.getReqId.return_value = 43
         self.conn.ib.ticker.return_value = self.ticker
         self.conn.ib.wrapper = self.wrapper
-        self.open = 1794493800  # 2026-11-12 09:30 in New York
+        today = datetime.now(timezone.utc)
+        self.open = max(start for start, end in regular_sessions(today.date().isoformat()) if end <= today.timestamp())
         self.conn.ib.reqHistoricalData.return_value[0].date = datetime.fromtimestamp(self.open-60, timezone.utc)
         self.feed.snapshot(self.conn, 7, 5, 'rth', fast=True)
         self.addCleanup(self.feed.stop)
@@ -164,6 +165,77 @@ class StockTradeTests(TestCase):
         contract = Future('MES', '20261218', 'CME', currency='USD', conId=7, localSymbol='MESZ6')
         self.ticker.contract = contract
         self.conn.get_option_position_by_con_id.return_value['contract'] = contract
+
+    def level1(self, stamp, price, kind=4, size=1, mode=1):
+        with patch('time.time', return_value=stamp + .1):
+            self.wrapper.tcpDataArrived()
+            self.wrapper.lastTime = datetime.fromtimestamp(stamp, timezone.utc)
+            self.wrapper.marketDataType(40, mode)
+            self.wrapper.priceSizeTick(40, kind, price, size)
+            self.wrapper.tcpDataProcessed()
+
+    def open_mnq(self):
+        self.feed.stop(reset_cooldown=True)
+        self.contract = Future('MNQ', '20261218', 'CME', currency='USD', conId=7, localSymbol='MNQZ6')
+        self.ticker.contract = self.contract
+        self.conn.get_option_position_by_con_id.return_value['contract'] = self.contract
+        self.feed.snapshot(self.conn, 7, 5, 'rth', fast=True)
+        self.state = self.feed.states[7]
+        self.wrapper.startTicker(40, self.contract, 'mktData')
+
+    def test_silent_mnq_last_uses_one_exchange_timed_feed_for_all_panes(self):
+        self.open_mnq()
+        t = self.open
+        # A cached candle, current level-one trades and zero native Last events.
+        for second in (0, 1, 2):
+            self.level1(t + second, 110 + second)
+        self.conn.ib.client.reqMktData.assert_not_called()
+        for second in (3, 4, 5):
+            self.level1(t + second, 110 + second)
+        self.conn.ib.client.reqMktData.assert_called_once_with(43, self.contract, '375', False, False, [])
+        self.assertIsNone(self.state['last_tick'])
+        self.assertEqual(self.state['ticks'], 0)
+        self.batch([('RT', t+5.2, 101), ('RT', t+5.5, 104)], t+5.7)
+        for minutes in (1, 5, 15, 60):
+            pane = self.feed.packet(self.state, minutes, 'rth')
+            tail = pane['bars'][-1]
+            self.assertEqual((tail['time'],tail['open'],tail['high'],tail['low'],tail['close']),
+                             (t,101,104,101,104))
+            self.assertEqual(pane['source'], 'IB RT Trade Volume')
+            self.assertIsNone(pane['bid'])
+            self.assertIsNone(pane['ask'])
+        self.batch([('Last', t+6, 105)], t+6.1)
+        self.batch([('Last', t+35, 106)], t+35.1)
+        self.conn.ib.client.cancelMktData.assert_not_called()
+        self.batch([('Last', t+37, 107)], t+37.1)
+        self.conn.ib.client.cancelMktData.assert_called_once_with(43)
+        self.conn.ib.placeOrder.assert_not_called()
+
+    def test_inactive_quotes_and_healthy_or_denied_last_do_not_open_futures_fallback(self):
+        self.open_mnq()
+        t = self.open
+        for second in (0, 15, 40):  # isolated prints
+            self.level1(t+second, 111+second)
+        for i in range(9):
+            self.level1(t+41+i, 120+i, kind=1)
+        for i in range(9):
+            self.level1(t+51+i, 120+i, mode=2)
+        for i in range(5):
+            self.level1(t+60+i, 120+i, size=0)
+        for i in range(6):
+            self.batch([('Last',t+65+i,101)],t+65+i+.1)
+            self.level1(t+65+i+.2, 125+i)
+        self.conn.ib.errorEvent.emit(41, 10189, 'Not subscribed', self.contract)
+        for i in range(7):
+            self.level1(t+80+i, 130+i)
+        self.conn.ib.client.reqMktData.assert_not_called()
+
+    def test_silent_stock_does_not_enable_cme_fallback(self):
+        self.wrapper.startTicker(40, self.contract, 'mktData')
+        for i in range(7):
+            self.level1(self.open+i, 101+i)
+        self.conn.ib.client.reqMktData.assert_not_called()
+        self.assertIsNone(self.state['last_tick'])
 
     def test_seeded_mes_keeps_backlogged_b3_trades_out_of_b4(self):
         self.prepare_mes()
