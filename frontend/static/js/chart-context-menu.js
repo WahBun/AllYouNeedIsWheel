@@ -13,7 +13,11 @@
   if(identity!==weekSeedKey){weekSeedKey=identity;weekSeedDone=false;weekSeedRetry=0;weekSeedReturned=false;rectangleHistoryRequested=false;}
   if(weekSeedDone||Date.now()<weekSeedRetry)return;
   weekSeedRetry=Date.now()+30000;
-  const body={con_id:p.con_id,before:previous[0].time,interval:p.interval,session:p.session,recent:true};
+  // A futures snapshot can contain old disk bars and just a few new trades.
+  // Let the recent week fill the space between them. Manual pages still end
+  // at the oldest loaded candle.
+  const before=p.security_type==='FUT'&&Number.isFinite(p.server_time)?Math.floor(p.server_time):previous[0].time;
+  const body={con_id:p.con_id,before,interval:p.interval,session:p.session,recent:true};
   queueMicrotask(()=>window.webkit?.messageHandlers.historyRequest?.postMessage(body));
  }
  // Recheck after the recent page is applied. A saved box can need one older
@@ -42,12 +46,21 @@
  window.prepareAccountChart=()=>{accountTransition=true;document.body.style.opacity='.65';};
  const receiveChart=window.receive;
  window.receive=packet=>{
-  const preserve=(accountTransition||countdownPacket?.generation!==packet.generation)&&packet.bars?.length&&previous.length&&countdownPacket?.con_id===packet.con_id&&countdownPacket?.interval===packet.interval&&countdownPacket?.session===packet.session;
-  const range=preserve?chart.timeScale().getVisibleLogicalRange():null;
+  const sameChart=countdownPacket?.con_id===packet.con_id&&countdownPacket?.interval===packet.interval&&countdownPacket?.session===packet.session;
+  const preserve=(accountTransition||countdownPacket?.generation!==packet.generation)&&packet.bars?.length&&previous.length&&sameChart;
+  const fillingGap=sameChart&&!preserve&&packet.security_type==='FUT'&&packet.mode!=='delta'&&previous.length&&
+   packet.bars?.length>previous.length&&packet.bars.at(-1).time===previous.at(-1).time;
+  const scale=chart.timeScale();
+  const range=preserve||fillingGap?scale.getVisibleLogicalRange():null;
+  // Inserting missing sessions changes the index of a visible candle even
+  // when neither end of the series moves. Anchor by its exchange timestamp.
+  const anchor=fillingGap&&range?series.dataByIndex(Math.floor(range.to),LightweightCharts.MismatchDirection.NearestLeft):null;
+  const oldIndex=anchor?scale.timeToIndex(anchor.time):null;
   const auto=activePriceScale().options().autoScale,prices=preserve&&!auto?activePriceScale().getVisibleRange():null;
   let offset=null;
-  if(range){const next=new Map(packet.bars.map((b,i)=>[b.time,i]));const index=previous.findIndex(b=>next.has(b.time));if(index>=0)offset=next.get(previous[index].time)-index;}
+  if(preserve&&range){const next=new Map(packet.bars.map((b,i)=>[b.time,i]));const index=previous.findIndex(b=>next.has(b.time));if(index>=0)offset=next.get(previous[index].time)-index;}
   receiveChart(packet);
+  if(oldIndex!==null){const index=scale.timeToIndex(anchor.time);if(index!==null&&index!==oldIndex)offset=index-oldIndex;}
   requestWeekSeed();
   if(range&&offset!==null)chart.timeScale().setVisibleLogicalRange({from:range.from+offset,to:range.to+offset});
   if(prices)activePriceScale().setVisibleRange(prices);

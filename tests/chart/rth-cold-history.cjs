@@ -4,6 +4,7 @@ const {start}=require('./market-feed/harness.cjs');
 const row=time=>({time,open:100,high:102,low:99,close:101});
 const first=Date.UTC(2026,9,20,13,30)/1000;
 const bars=Array.from({length:81},(_,i)=>row(first+i*300));
+const serverTime=bars.at(-1).time+30;
 const older=Array.from({length:4},(_,day)=>bars.map(b=>({...b,time:b.time-(4-day)*86400}))).flat();
 (async()=>{const h=await start(),browser=await chromium.launch();try{
  for(const count of [1,2,3,4]){
@@ -18,7 +19,7 @@ const older=Array.from({length:4},(_,day)=>bars.map(b=>({...b,time:b.time-(4-day
     reads.push({interval:Number(u.searchParams.get('interval')),session:u.searchParams.get('session'),recent:u.searchParams.get('recent'),before:Number(u.searchParams.get('before'))});
     await held;return route.fulfill({json:{account_epoch:'mock-epoch',bars:older}}).catch(()=>{});
    }
-   if(u.pathname.includes('stock-chart/')||u.pathname.includes('stock-chart-latest/'))return route.fulfill({json:{con_id:7,account_epoch:'mock-epoch',generation:'cold',interval:Number(u.searchParams.get('interval')),session:'rth',security_type:'FUT',symbol:'MES',server_time:Date.now()/1000,bars}});
+   if(u.pathname.includes('stock-chart/')||u.pathname.includes('stock-chart-latest/'))return route.fulfill({json:{con_id:7,account_epoch:'mock-epoch',generation:'cold',interval:Number(u.searchParams.get('interval')),session:'rth',security_type:'FUT',symbol:'MES',server_time:serverTime,bars}});
    return route.continue();
   });
   await p.goto(h.url+'/superchart?con_id=7&session=rth');
@@ -28,7 +29,7 @@ const older=Array.from({length:4},(_,day)=>bars.map(b=>({...b,time:b.time-(4-day
   // No gesture or new tick is needed, including when the market is closed.
   for(let i=0;i<100&&!reads.length;i++)await p.waitForTimeout(25);
   assert.equal(reads.length,1,'RTH main chart seeds without dragging; passive 1m panes do not fan out');
-  assert.deepEqual(reads[0],{interval:5,session:'rth',recent:'1',before:first});
+  assert.deepEqual(reads[0],{interval:5,session:'rth',recent:'1',before:serverTime});
   assert.equal(await frame.evaluate(()=>previous.length),81,'first paint remains available during history read');
   if(count===4)await p.screenshot({path:'/tmp/wheel-rth-cold-before.png'});
   release();await frame.waitForFunction(()=>previous.length===405);
