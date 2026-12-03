@@ -12,24 +12,34 @@ class HistoryBudget:
         self.loop = asyncio.get_running_loop()
         self.total = asyncio.Semaphore(self.MAX_PENDING)
         self.optional = asyncio.Semaphore(self.MAX_OPTIONAL)
+        self.repair = asyncio.Semaphore(1)
 
-    async def acquire(self, optional):
-        if optional:
-            await self.optional.acquire()
+    async def acquire(self, optional, repair=False):
+        if repair:
+            await self.repair.acquire()
         try:
-            await self.total.acquire()
-        except BaseException:
             if optional:
-                self.optional.release()
+                await self.optional.acquire()
+            try:
+                await self.total.acquire()
+            except BaseException:
+                if optional:
+                    self.optional.release()
+                raise
+        except BaseException:
+            if repair:
+                self.repair.release()
             raise
 
-    def release(self, optional):
+    def release(self, optional, repair=False):
         self.total.release()
         if optional:
             self.optional.release()
+        if repair:
+            self.repair.release()
 
 
-async def read_history(conn, *args, optional=False, background=None, **kwargs):
+async def read_history(conn, *args, optional=False, repair=False, background=None, **kwargs):
     """Reserve primary-chart capacity; canceled callers do not free live IB reads."""
     loop = asyncio.get_running_loop()
     budget = getattr(conn, '_chart_history_budget', None)
@@ -41,9 +51,10 @@ async def read_history(conn, *args, optional=False, background=None, **kwargs):
     def current():
         return identity(conn) == scope and conn.is_connected()
 
-    await budget.acquire(optional)
+    optional = optional or repair
+    await budget.acquire(optional, repair)
     if not current():
-        budget.release(optional)
+        budget.release(optional, repair)
         raise ValueError('Chart history context changed while waiting')
 
     async def request_history():
@@ -57,7 +68,7 @@ async def read_history(conn, *args, optional=False, background=None, **kwargs):
     try:
         task = asyncio.ensure_future(request_history())
     except BaseException:
-        budget.release(optional)
+        budget.release(optional, repair)
         raise
 
     def cleanup(done):
@@ -82,7 +93,7 @@ async def read_history(conn, *args, optional=False, background=None, **kwargs):
         try:
             cleanup(done)
         finally:
-            budget.release(optional)
+            budget.release(optional, repair)
 
     task.add_done_callback(finished)
     try:

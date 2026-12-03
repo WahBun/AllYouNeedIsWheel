@@ -183,10 +183,11 @@ def bar_close_time(bar, minutes, session, now, contract=None):
 class StockChart:
     MAX_CONTRACTS = 8  # Two independent four-chart pages; never unbounded.
     IDLE_SECONDS = 300  # Keep a bounded subscription warm across short app switches.
-    def __init__(self, history_cache=None, minute_cache=None):
+    def __init__(self, history_cache=None, minute_cache=None, stock_minute_cache=None):
         from api.services.chart_eight_history import EightHourHistory
         self.eight_history = EightHourHistory(self, history_cache)
         self.minute_cache = minute_cache if minute_cache is not None else MinuteHistoryCache()
+        self.stock_minute_cache = stock_minute_cache if stock_minute_cache is not None else MinuteHistoryCache(stocks=True)
         self.active = None
         self.states = {}
         self.next_request = {}
@@ -628,7 +629,8 @@ class StockChart:
                     if self.states.get(con_id) is state:
                         for listener in tuple(self.listeners):
                             listener(state)
-                trades = state['timed_trades'] = ChartTrades(state, publish_trades, self.minute_cache)
+                cache = self.stock_minute_cache if contract.secType == 'STK' else self.minute_cache
+                trades = state['timed_trades'] = ChartTrades(state, publish_trades, cache)
                 trades.remember_history(bars, history_requested)
                 if live_only:
                     if pending_seed is None:

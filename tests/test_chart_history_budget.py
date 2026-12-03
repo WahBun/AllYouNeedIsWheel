@@ -39,6 +39,29 @@ class HistoryBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.gather(*optional,*primary),[[i] for i in range(8)])
         self.assertEqual(peak,4)
 
+    async def test_slow_repairs_share_one_slot_until_native_completion(self):
+        conn = self.connection()
+        gate = asyncio.Event()
+        started = []
+        async def request(i):
+            started.append(i)
+            await gate.wait()
+            return [i]
+        conn.ib.reqHistoricalDataAsync.side_effect = request
+        first = asyncio.create_task(read_history(conn, 1, repair=True))
+        queued = asyncio.create_task(read_history(conn, 2, repair=True))
+        other = asyncio.create_task(read_history(conn, 3, optional=True))
+        primary = asyncio.create_task(read_history(conn, 4))
+        await self.spin()
+        self.assertEqual(set(started), {1, 3, 4})
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertNotIn(2, started)
+        gate.set()
+        self.assertEqual(await asyncio.gather(queued, other, primary), [[2], [3], [4]])
+        self.assertEqual(conn._chart_history_budget.repair._value, 1)
+
     async def test_cancelled_live_read_holds_budget_until_sdk_cleanup_and_releases_subscription(self):
         conn=self.connection(); gate=asyncio.Event()
         async def request(*args,**kwargs):
