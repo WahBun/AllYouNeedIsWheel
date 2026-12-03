@@ -445,13 +445,90 @@ class StockTradeTests(TestCase):
         fresh = [bar(now - 5, 7419.5, 7421, 7410, 7412.25)]
         self.conn.ib.reqHistoricalDataAsync = AsyncMock(return_value=fresh)
         self.batch([('RT', now + 60.1, 7408)], now + 60.4)
-        with patch('time.time', return_value=now + 65):
+        with patch('time.time', return_value=now + 65), patch('asyncio.sleep', new_callable=AsyncMock):
             retry.set()
             loop.run_until_complete(recovery)
             rows = self.feed.packet(self.state, 1, 'rth')['bars']
             self.assertEqual((rows[-2]['open'], rows[-2]['high'], rows[-1]['close']), (7419.5, 7421, 7408))
-            self.conn.ib.reqHistoricalDataAsync.assert_awaited_once()
+            self.assertEqual([call.args[2] for call in self.conn.ib.reqHistoricalDataAsync.await_args_list], ['7200 S', '2 D'])
             loop.run_until_complete(loop.shutdown_default_executor())
+
+    def test_recent_repair_publishes_before_full_repair_and_preserves_live_tail(self):
+        t = self.open
+        self.cold_open()
+        loop = asyncio.get_event_loop()
+        full = asyncio.Event()
+        fetched = []
+        def bar(stamp, price):
+            return BarData(date=datetime.fromtimestamp(stamp, timezone.utc), open=price,
+                           high=price, low=price, close=price, volume=2)
+        async def read(contract, end, duration, size, what, **kwargs):
+            fetched.append((end, duration, size, what, kwargs))
+            if duration == '7200 S':
+                return [bar(t-86400, 999), bar(t, 100), bar(t+60, 102), bar(t+300, 999)]
+            await full.wait()
+            return [bar(t-60, 98), bar(t, 101), bar(t+60, 102)]
+        self.conn.ib.reqHistoricalDataAsync = AsyncMock(side_effect=read)
+        self.batch([('RT',t+301.2,105)], t+301.5)
+        task = self.state['recovery_task']
+        async def run():
+            for _ in range(20):
+                await tick(0)
+                if len(fetched) >= 2:
+                    break
+            self.assertEqual([r[1] for r in fetched], ['7200 S','2 D'])
+            self.assertTrue(all(r[4]['timeout'] > 19.5 for r in fetched))
+            self.assertEqual(fetched[0][0].timestamp(), t+300)
+            self.assertTrue(all(r[2:4] == ('1 min','TRADES') and not r[4]['useRTH'] for r in fetched))
+            self.assertEqual([(b['time'], b['close']) for b in self.state['bars']], [(t,100),(t+60,102),(t+300,105)])
+            self.batch([('RT',t+360.2,107)],t+360.5)
+            full.set()
+            await task
+            self.assertEqual([b['close'] for b in self.state['bars']], [98,101,102,105,107])
+            self.assertEqual(self.state['last_tick'], t+360.2)
+            for interval in (1,5,15,60):
+                self.assertEqual(self.feed.packet(self.state, interval,'rth')['bars'][-1]['close'],107)
+            self.conn.ib.placeOrder.assert_not_called()
+        tick = asyncio.sleep
+        with patch('time.time', return_value=t+302), patch('asyncio.sleep', new=lambda _: tick(0)):
+            loop.run_until_complete(run())
+
+    def test_stock_minute_cache_survives_restart_and_stays_separate_from_futures_and_paper(self):
+        with tempfile.TemporaryDirectory() as d:
+            opened = self.open
+            now = opened + 305
+            self.feed.stop(reset_cooldown=True)
+            self.conn.host, self.conn.port, self.conn.account_id = 'fixture', 4001, 'live-fixture'
+            cache = self.feed.stock_minute_cache = MinuteHistoryCache(d)
+            self.conn.ib.reqHistoricalData.return_value = [
+                BarData(date=datetime.fromtimestamp(opened + i*60, timezone.utc), open=50, high=51, low=49, close=50)
+                for i in range(6)]
+            with patch('time.time', return_value=now):
+                loop = asyncio.get_event_loop()
+                saved = threading.Event()
+                write = cache.merge_closed
+                def save(*args):
+                    write(*args)
+                    saved.set()
+                with patch.object(cache, 'merge_closed', side_effect=save):
+                    self.feed.snapshot(self.conn, 7, 1, 'rth', fast=True)
+                    self.assertTrue(saved.wait(2))
+                state = self.feed.states[7]
+                key = cache.key(state, minute=True)
+                self.assertIs(state['timed_trades'].cache, cache)
+                self.feed.stop(reset_cooldown=True)
+                self.feed = StockChart(stock_minute_cache=cache)
+                self.addCleanup(self.feed.stop)
+                self.assertNotEqual(self.feed.minute_cache.directory, self.feed.stock_minute_cache.directory)
+                with patch.object(self.feed.initial_history, 'read', return_value=([], [], [], 15, now)):
+                    self.feed.snapshot(self.conn, 7, 1, 'rth', fast=True, background=True)
+                st = self.feed.states[7]
+                loop.run_until_complete(st['timed_trades'].cache_restore)
+                self.assertEqual([b['time'] for b in st['bars']], [opened+i*60 for i in range(5)])
+                self.assertIsNone(st['last_tick'])
+                self.conn.port, self.conn.account_id = 4002, 'paper-fixture'
+                self.assertIsNone(cache.load(cache.key(st,minute=True), now))
+                self.assertIsNotNone(cache.load(key,now))
 
     def test_timeout_admits_one_live_stream_and_recovers_broker_history(self):
         t = self.open
@@ -481,7 +558,7 @@ class StockTradeTests(TestCase):
         self.assertEqual(self.state['bars'][-1]['close'], 106)
         self.assertGreater(self.state['history_revision'], 0)
         self.assertTrue(self.feed.packet(self.state, 1, 'rth')['historical'])
-        self.conn.ib.reqHistoricalDataAsync.assert_awaited_once()
+        self.assertEqual([call.args[2] for call in self.conn.ib.reqHistoricalDataAsync.await_args_list], ['7200 S', '2 D'])
         self.conn.ib.placeOrder.assert_not_called()
 
     def test_delayed_last_can_be_first_and_retired_recovery_cannot_publish(self):

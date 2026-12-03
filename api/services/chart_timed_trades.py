@@ -1,6 +1,7 @@
 """Exchange-timed candles. The extra IB ticker is private to the chart."""
 import asyncio
 from bisect import bisect_left
+from datetime import datetime, timezone
 import logging
 import math
 import time
@@ -21,7 +22,7 @@ class ChartTrades:
         self.cme = cme_regular(state['contract'])
         self.max_clock_lead = 1 if self.cme else 0
         self.cache = cache
-        self.cache_key = cache.key(state, minute=True) if cme_regular(state['contract']) else None
+        self.cache_key = cache.key(state, minute=True)
         self.cache_restore = None
         self.wire_times = {}
         self.request_id = None
@@ -187,8 +188,10 @@ class ChartTrades:
         if self.cache_key:
             self.cache_restore = asyncio.get_event_loop().create_task(restore_closed())
 
-        def apply_history(history, started):
+        def apply_history(history, started, closed_before=None):
             rows = minute_bars(history)
+            if closed_before is not None:
+                rows = [r for r in rows if closed_before - 7200 <= r['time'] <= closed_before - 60]
             if rows:
                 merge_minute_history(state, rows, started)
                 self.remember_history(rows, started)
@@ -222,21 +225,35 @@ class ChartTrades:
                             self.start()
                     else:
                         delay = 60
+            # Only the post-timeout repair changes. The four panes still share
+            # this task and the existing optional IB request budget.
+            recent = True
+            got_recent = False
+            gap_end = None
             while True:
                 await asyncio.sleep(delay)
                 if not current():
                     return
                 started = time.time()
                 try:
-                    history = await read_history(conn, contract, '', '2 D', '1 min', 'TRADES',
-                                                 useRTH=False, formatDate=2, keepUpToDate=False, timeout=15, optional=True, background=False)
+                    if gap_end is None:
+                        gap_end = int(started) // 60 * 60
+                    end = datetime.fromtimestamp(gap_end, timezone.utc) if recent else ''
+                    history = await read_history(conn, contract, end, '7200 S' if recent else '2 D', '1 min', 'TRADES',
+                                                 useRTH=False, formatDate=2, keepUpToDate=False,
+                                                 timeout=60 if recent else 90, repair=True, background=False)
                 except Exception:
                     logging.getLogger('autotrader.api').warning('Chart minute history retry failed')
                     history = []
                 if not current():
                     return
-                if apply_history(history, started):
-                    return
+                if apply_history(history, started, gap_end if recent else None):
+                    if not recent:
+                        return
+                    got_recent = True
+                # A partial window can restore the opening candles; it does
+                # not complete the full seed. Never repeat a successful slice.
+                recent = not recent and not got_recent
                 delay = min(60, delay * 2)
 
         task = state['recovery_task'] = asyncio.get_event_loop().create_task(recover())

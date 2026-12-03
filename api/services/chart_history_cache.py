@@ -166,10 +166,11 @@ class HistoryCache:
 
 
 class MinuteHistoryCache(HistoryCache):
-    """Closed IB minute bars shared by all intraday panes of a CME contract."""
+    """Closed broker minutes. Stock and CME caches have separate eviction limits."""
 
-    def __init__(self, directory=None):
-        super().__init__(directory if directory is not None else Path(__file__).resolve().parents[2] / '.api-cache' / 'chart-cme-minutes-v1')
+    def __init__(self, directory=None, *, stocks=False):
+        name = 'chart-stock-minutes-v1' if stocks else 'chart-cme-minutes-v1'
+        super().__init__(directory if directory is not None else Path(__file__).resolve().parents[2] / '.api-cache' / name)
 
     def remember(self, key, rows, cutoff):
         if not key or not rows:
