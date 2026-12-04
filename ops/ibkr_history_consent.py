@@ -49,6 +49,22 @@ def callback_code(path, expected_state):
     return query['code'][0]
 
 
+def registered_public_client(reply, redirect):
+    # RFC 7591 client metadata describes capabilities, not a user's token.
+    # IB's public registration lists MCP capabilities, including optional writes.
+    # Never copy this list to the authorization URL or into an issued grant.
+    if not isinstance(reply, dict) or not isinstance(reply.get('client_id'), str) or not reply['client_id'].strip():
+        raise HistorySetupError('IBKR did not register the preview client')
+    if reply.get('redirect_uris') != [redirect]:
+        raise HistorySetupError('IBKR did not register this local callback')
+    if reply.get('token_endpoint_auth_method') != 'none' or reply.get('client_secret'):
+        raise HistorySetupError('IBKR did not register a public PKCE client')
+    registered_scope = reply.get('scope')
+    if not isinstance(registered_scope, str) or 'mcp.read' not in registered_scope.split():
+        raise HistorySetupError('IBKR registration does not include market data read access')
+    return reply['client_id']
+
+
 def authorize():
     import httpx
     from authlib.integrations.httpx_client import OAuth2Client
@@ -88,10 +104,8 @@ def authorize():
             registered = http.post(issuer['registration_endpoint'],json=metadata)
             registered.raise_for_status()
             client = registered.json()
-        if (not client.get('client_id') or client.get('token_endpoint_auth_method','none') != 'none'
-                or set(client.get('scope',SCOPE).split()) != SCOPES or client.get('redirect_uris') != [redirect]):
-            raise HistorySetupError('Registration did not match read-only consent')
-        with OAuth2Client(client['client_id'],redirect_uri=redirect,scope=SCOPE,code_challenge_method='S256',
+        client_id = registered_public_client(client, redirect)
+        with OAuth2Client(client_id,redirect_uri=redirect,scope=SCOPE,code_challenge_method='S256',
                           token_endpoint_auth_method='none',timeout=10,follow_redirects=False) as auth:
             verifier = secrets.token_urlsafe(64)
             url,_ = auth.create_authorization_url(issuer['authorization_endpoint'],state=state,
@@ -105,14 +119,13 @@ def authorize():
                 raise HistorySetupError('Consent did not complete')
             token = dict(auth.fetch_token(TOKEN,code=code,grant_type='authorization_code',
                                           code_verifier=verifier,redirect_uri=redirect,resource=RESOURCE))
-    # This code exchange follows our own exact-scope PKCE request. RFC 6749
-    # permits omitting scope when it is identical to the requested scope.
-    token.setdefault('scope',SCOPE)
+    # The registered client can request more rights. Require the issuer to
+    # explicitly confirm the exact granted scopes before even fetching identity.
     check_grant(token)
     if not token.get('refresh_token') or not token.get('expires_at'):
         raise HistorySetupError('IBKR did not grant renewable read-only access')
     account = identify(token)
-    keychain().set_password(SERVICE,KEY,json.dumps(dict(account=account,client_id=client['client_id'],token=token)))
+    keychain().set_password(SERVICE,KEY,json.dumps(dict(account=account,client_id=client_id,token=token)))
     print('Renewable read-only consent saved to the macOS login Keychain.')
 
 

@@ -68,8 +68,7 @@ def runtime_token(account):
                               timeout=8, follow_redirects=False) as client:
                 updated = dict(client.refresh_token(TOKEN, refresh_token=token['refresh_token'],
                                                     resource=RESOURCE, scope=SCOPE))
-            # A refresh may omit unchanged scope or omit an unrotated refresh token (RFC 6749).
-            updated.setdefault('scope',token['scope'])
+            # Never infer the actual permissions from the client's broad registration.
             updated.setdefault('refresh_token',token['refresh_token'])
             check_grant(updated)
             if identify(updated) != account:
