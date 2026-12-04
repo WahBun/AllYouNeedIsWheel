@@ -1,0 +1,6 @@
+# Optional on the machine explicitly authorized for IBKR history.
+# The existing chart and Gateway installation do not require these packages.
+mcp==1.30.0
+Authlib>=1.6,<2
+keyring>=25,<26
+httpx[socks]>=0.27,<1

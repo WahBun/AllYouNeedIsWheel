@@ -259,6 +259,29 @@ class StockTradeTests(TestCase):
         self.conn.ib.client.reqMktData.assert_called_once_with(43, self.ticker.contract, '375', False, False, [])
         self.conn.ib.placeOrder.assert_not_called()
 
+    def test_configured_rth_recovers_when_native_slots_full_without_changing_trading_quotes(self):
+        from api.services.chart_initial_history import ChartHistoryPending
+        from unittest.mock import Mock
+        self.prepare_mes()
+        self.conn.account_id = 'U_FIXTURE'
+        self.conn.ib.managedAccounts.return_value = [self.conn.account_id]
+        self.feed.rth_reader = Mock(return_value=[
+            dict(t=self.open*1000,o=101,h=104,l=100,c=102)])
+        with patch.object(self.feed.initial_history, 'read', side_effect=ChartHistoryPending('Busy')), \
+             patch('time.time', return_value=self.open+90):
+            packet = self.feed.snapshot(self.conn, 7, 1, 'rth', fast=True, background=True)
+            state = self.feed.states[7]
+            self.assertTrue(state['rth_history_checked'])
+            asyncio.get_event_loop().run_until_complete(state['rth_backfill'].task)
+            packet = self.feed.packet(state, 1, 'rth')
+            self.assertEqual([(b['time'],b['close']) for b in packet['bars']], [(self.open,102)])
+            self.assertEqual(state['bars'],[])
+            self.assertIsNone(packet['bid'])
+            self.assertIsNone(packet['ask'])
+            self.assertIsNone(state['last_tick'])
+            self.conn.ib.placeOrder.assert_not_called()
+            self.feed.rth_reader.assert_called_once_with('U_FIXTURE',7,'MES','MESZ6','CME')
+
     def test_pending_mes_seed_streams_each_trade_and_merges_history_without_price_rollback(self):
         from api.services.chart_stream import ChartStreams
         self.prepare_mes()

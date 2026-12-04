@@ -204,6 +204,8 @@ class ChartTrades:
                 try:
                     result = await pending_seed()
                 except HistoryDeferred:
+                    if state.get('rth_backfill') and current():
+                        state['rth_history_checked'] = True
                     result = None
                 except ValueError:
                     result = None
@@ -212,6 +214,10 @@ class ChartTrades:
                     return
                 if result is not None:
                     history, permissions, errors, elapsed, started = result
+                    if state.get('rth_backfill') and (not errors or history) and not permissions:
+                        state['rth_history_checked'] = True
+                    if permissions and state.get('rth_backfill'):
+                        state['history_permission_denied'] = True
                     if apply_history(history, started):
                         record_history_health(conn, state['con_id'], 'success')
                         return
@@ -247,6 +253,8 @@ class ChartTrades:
                     history = []
                 if not current():
                     return
+                if history and state.get('rth_backfill'):
+                    state['rth_history_checked'] = True
                 if apply_history(history, started, gap_end if recent else None):
                     if not recent:
                         return

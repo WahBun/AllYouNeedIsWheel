@@ -49,6 +49,14 @@ def state():
 
 
 class FuturesSessionTests(unittest.TestCase):
+    def setUp(self):
+        # The packet derives its live session calendar from the current UTC date.
+        # Keep the business date on the same exchange day as the fixed October bars.
+        window = patch('api.services.stock_chart.regular_sessions',
+                       side_effect=lambda day, cme=False: regular_sessions('2026-10-15', cme))
+        window.start()
+        self.addCleanup(window.stop)
+
     def test_normal_dst_holiday_early_close_and_asset_isolation(self):
         for day,opening,closing,count in [
             ('2026-10-15','2026-10-15T13:30:00+00:00','2026-10-15T20:15:00+00:00',81),
