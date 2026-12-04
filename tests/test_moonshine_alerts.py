@@ -47,6 +47,18 @@ class MoonshineTests(unittest.TestCase):
         self.runtime.process(('price', scope or self.scope, cid, price, 'IB Paper', now or START+361))
     def events(self, scope=None): return self.store.events(scope or self.scope, 0)['events']
 
+    def test_resume_requires_exact_daily_identity_and_all_four_levels(self):
+        self.install()
+        self.tick(101)
+        key = self.scope, 7, self.plan['day'], 1
+        self.assertEqual(self.store.saved_moonshine(*key)['hits'], [True,False,False,False])
+        for args in [(self.other,*key[1:]),(self.scope,8,*key[2:]),
+                     (self.scope,7,'2026-10-22',1),(self.scope,7,key[2],2)]:
+            self.assertIsNone(self.store.saved_moonshine(*args))
+        with self.store.connect() as db:
+            db.execute('DELETE FROM moonshine_targets WHERE target=3')
+        self.assertIsNone(self.store.saved_moonshine(*key))
+
     def test_shared_rules_conflicts_persistence_and_account_isolation(self):
         defaults = self.store.moonshine_rules(self.scope)
         self.assertEqual(defaults, dict(version=1, inner=.5, outer=.8, spx='VIX', ndx='VXN'))
@@ -212,6 +224,37 @@ class MoonshineTests(unittest.TestCase):
 
 
 class MonitorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_process_restart_reuses_same_day_plan_when_history_is_down(self):
+        # Exercise the production loader and consumer across process restart.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'notifications.db'
+            original=NotificationStore(path)
+            scope=account_scope('U_TEST')
+            original.moonshine_plan(scope,make_plan())
+            runtime=NotificationRuntime(NotificationStore(path))
+            monitor=runtime.moonshine
+            conn=Mock();conn.account_id='U_TEST';conn.is_connected.return_value=True
+            conn.ib.qualifyContractsAsync=AsyncMock(return_value=[contract()])
+            conn.ib.reqContractDetailsAsync=AsyncMock(return_value=[])
+            with patch.object(m.time,'time',return_value=START+600), patch.object(m,'read_history',new=AsyncMock(side_effect=TimeoutError)) as history:
+                monitor.pulse(conn,scope,START+600)
+                await asyncio.gather(*monitor.tasks.values())
+                self.assertIn(7,monitor.pulse(conn,scope,START+600))
+                history.assert_not_awaited()
+                while not runtime.queue.empty(): runtime.process(runtime.queue.get_nowait())
+                for _ in range(2): runtime.process(('price',scope,7,110,'IB Live',START+600))
+                fired=original.events(scope,0)['events']
+                self.assertEqual(len(fired),2)
+                self.assertTrue(all('after reconnect' in event['body'] for event in fired))
+                self.assertFalse(original.saved_moonshine(scope,8,make_plan()['day'],1))
+                monitor.reset()
+                monitor.pulse(conn,scope,START+600)
+                await asyncio.gather(*monitor.tasks.values())
+                while not runtime.queue.empty(): runtime.process(runtime.queue.get_nowait())
+                runtime.process(('price',scope,7,110,'IB Live',START+600))
+                self.assertEqual(len(original.events(scope,0)['events']),2)
+                conn.ib.placeOrder.assert_not_called();conn.ib.cancelOrder.assert_not_called()
+
     async def test_index_intraday_failure_uses_daily_without_future_seed(self):
         conn=Mock();conn.account_id='DU_TEST';conn.is_connected.return_value=True
         conn.ib.reqContractDetailsAsync=AsyncMock(return_value=[])

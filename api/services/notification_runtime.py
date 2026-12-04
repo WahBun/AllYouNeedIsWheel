@@ -35,7 +35,7 @@ class NotificationRuntime:
         self.confirmed_cancels = set()
         self.gap = False
         self.health = 'Waiting for a live quote'
-        self.moonshine = MoonshineMonitor(self.enqueue)
+        self.moonshine = MoonshineMonitor(self.enqueue, self.store.saved_moonshine)
         self.moonshine_plans = {}
         self.moonshine_rules = {}
         self.moonshine_resync = threading.Event()
@@ -293,6 +293,7 @@ class NotificationRuntime:
                     if not plan['hits'][i] and (price <= target if i % 2 else price >= target):
                         self.store.moonshine_hit(scope, plan, i, price, mode, now)
                         plan['hits'][i] = True
+                plan.pop('first_after_resume', None)
             for alert in self.active:
                 if alert['scope'] != scope or alert['cid'] != cid or now < (alert.get('monitor_since') or alert['created']): continue
                 key = alert['id'], alert['version']
