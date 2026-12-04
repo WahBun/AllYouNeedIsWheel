@@ -207,6 +207,7 @@ class OptionsDatabase:
 
             close_order_columns = {
                 'tif': 'TEXT',
+                'option_session': 'TEXT',
                 'amendment_pending': 'TEXT',
                 'cancellation_pending': 'TEXT',
                 'intent': "TEXT NOT NULL DEFAULT 'OPEN'",
@@ -281,8 +282,8 @@ class OptionsDatabase:
                  earnings_max_contracts, earnings_premium_per_contract, 
                  earnings_total_premium, earnings_return_on_cash, 
                  earnings_return_on_capital, status, executed, isRollover,
-                 rollover_close_order_id, tif)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 rollover_close_order_id, tif, option_session)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 timestamp,
                 order_data.get('ticker', ''),
@@ -319,7 +320,8 @@ class OptionsDatabase:
                 False,
                 order_data.get('isRollover', False),
                 order_data.get('rollover_close_order_id'),
-                order_data.get('tif')
+                order_data.get('tif'),
+                order_data.get('option_session')
             ))
 
         return cursor.lastrowid
@@ -438,7 +440,17 @@ class OptionsDatabase:
             return [dict(row) for row in conn.execute(
                 'SELECT id, perm_id, account_id FROM orders')]
 
-    def claim_order_for_execution(self, order_id):
+    def update_pending_option_entry_tif(self, order_id, account, expected, tif):
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute('''
+                UPDATE orders SET tif = ?
+                WHERE id = ? AND account_id = ? AND status = 'pending' AND executed = 0
+                  AND action = 'SELL' AND option_type IN ('PUT', 'CALL')
+                  AND COALESCE(intent, 'OPEN') = 'OPEN' AND COALESCE(isRollover, 0) = 0
+                  AND COALESCE(tif, 'DAY') = ?
+            ''', (tif, order_id, account, expected)).rowcount == 1
+
+    def claim_order_for_execution(self, order_id, expected_entry_tif=None):
         """Atomically claim a pending order so concurrent clicks cannot submit it twice."""
         conn = None
         try:
@@ -448,7 +460,8 @@ class OptionsDatabase:
                 UPDATE orders
                 SET status = 'submitting'
                 WHERE id = ? AND status = 'pending' AND executed = 0
-            ''', (order_id,))
+                  AND (? IS NULL OR COALESCE(tif, 'DAY') = ?)
+            ''', (order_id, expected_entry_tif, expected_entry_tif))
             claimed = cursor.rowcount == 1
             conn.commit()
             return claimed

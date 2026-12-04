@@ -340,6 +340,17 @@ class OptionsService:
             **prices,
             **close_fields
         })
+        from core.order_timing import PAPER_EXTENDED_OPTIONS
+        session = order_data.get('option_session')
+        if session is None:
+            session = 'RTH'
+        if session not in ('RTH', 'EXTENDED'):
+            raise ValueError('Unknown option trading hours')
+        if session == 'EXTENDED' and (option_type not in ('CALL', 'PUT') or intent != 'OPEN'
+                or normalized.get('isRollover') or normalized['ticker'] not in PAPER_EXTENDED_OPTIONS
+                or not str(self.config.get('account_id', '')).startswith('DU') or self.config.get('port') != 4002):
+            raise ValueError('Extended hours require an eligible opening Paper option limit')
+        normalized['option_session'] = session if option_type in ('CALL', 'PUT') and intent == 'OPEN' else None
         normalized['tif'] = order_tif(normalized)
         return normalized
         
@@ -591,7 +602,7 @@ class OptionsService:
             'account_suffix': str(order_data['account_id'])[-4:]
         }, 201
       
-    def execute_order(self, order_id, db):
+    def execute_order(self, order_id, db, *, expected_entry_tif=None, expected_option_session='RTH'):
         """Validate, preflight, claim, and submit one pending option order."""
         if self.config.get('readonly', True) is not False:
             return {'success': False, 'error': 'Read-only mode: order submission is disabled'}, 403
@@ -617,6 +628,8 @@ class OptionsService:
                     "status": order.get('status')
                 }, 409
 
+            if (order.get('option_session') or 'RTH') != expected_option_session:
+                return {'success': False, 'error': 'Review the trading hours in Orders before executing.', 'status': 'pending'}, 409
             try:
                 order = self.validate_order_data(order)
             except ValueError as error:
@@ -637,6 +650,9 @@ class OptionsService:
                     "error": str(error),
                     "status": "rejected"
                 }, 400
+
+            if expected_entry_tif is not None and expected_entry_tif != order['tif']:
+                return {'success': False, 'error': 'Draft time in force changed. Refresh Orders.'}, 409
 
             if order.get('isRollover') and order.get('intent') == 'OPEN':
                 close_order_id = order.get('rollover_close_order_id')
@@ -746,13 +762,24 @@ class OptionsService:
                     "success": False,
                     "error": "Failed to create limit order"
                 }, 500
+            if order.get('option_session') == 'EXTENDED':
+                from core.order_timing import extended_option_contract
+                try:
+                    contract = extended_option_contract(conn, contract)
+                except ValueError as error:
+                    return {'success': False, 'error': str(error), 'status': 'pending'}, 409
+                ib_order.outsideRth = True
             ib_order.orderRef = f"AYNIW-{order_id}"
 
-            if not db.claim_order_for_execution(order_id):
+            # A draft TIF edit and Execute can arrive from different clients.
+            check_tif = None
+            if order['intent'] == 'OPEN' and order['option_type'] in ('CALL', 'PUT') and not order.get('isRollover'):
+                check_tif = order['tif']
+            if not db.claim_order_for_execution(order_id, check_tif):
                 current_order = db.get_order(order_id) or {}
                 return {
                     "success": False,
-                    "error": "Order is already being submitted or is no longer pending",
+                    "error": "Draft changed or is no longer pending. Refresh Orders.",
                     "status": current_order.get('status', 'unknown')
                 }, 409
             claimed = True

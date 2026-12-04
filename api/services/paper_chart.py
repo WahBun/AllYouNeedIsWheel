@@ -798,6 +798,8 @@ class PaperChart:
         parents = [r for r in rows if r['role'].split('_')[0] == 'entry']
         result['order_ref'] = group.get('ref')
         result['tif'] = result.get('tif') or (parent.order.tif if parent else 'DAY')
+        if parent and parent.contract.secType == 'OPT':
+            result['option_session'] = 'EXTENDED' if getattr(parent.order, 'outsideRth', False) else 'RTH'
         result['entry_type'] = parent.order.orderType if parent else 'LMT'
         result['allowed_tifs'] = ['DAY', 'GTC']
         if parent and parent.contract.secType == 'STK' and parent.contract.currency == 'USD' and parent.order.action in ('BUY', 'SELL') and parent.order.orderType == 'LMT':
@@ -1195,6 +1197,8 @@ class PaperChart:
                     actual_price = order.auxPrice if kind == 'STP' else order.lmtPrice
                     action = 'BUY' if (body.get('side') == 1) == (leg == 'entry') else 'SELL'
                     matches = matches and leg in ('entry','tp','sl') and order.action == action and order.orderType == kind
+                    if leg == 'entry' and body.get('option_session') == 'EXTENDED':
+                        matches = matches and order.outsideRth is True
                     matches = matches and (kind == 'MKT' or actual_price == expected_price)
                     matches = matches and order.tif == (body.get('tif','DAY') if leg == 'entry' else 'GTC')
                 expected_legs = {'entry'} | {leg for leg in ('tp','sl') if body.get(leg) is not None}
@@ -1543,7 +1547,8 @@ class PaperChart:
             orders[-1].transmit=True
             for order in orders:
                 order.account=account;order.tif=group.get('tif', 'DAY') if order is parent else 'GTC';order.orderRef=group['ref']
-                order.outsideRth = contract.secType == 'FUT'
+                order.outsideRth = (contract.secType == 'FUT' or
+                    (order is parent and entry_kind == 'entry' and group.get('option_session') == 'EXTENDED'))
             if entry_kind == 'add' and group.get('pending_add_edit'):
                 from api.services.chart_add_quantity import intent
                 from types import SimpleNamespace
@@ -1772,6 +1777,11 @@ class PaperChart:
                         amount = Decimal(str(working_price))
                     prices = [amount]
                     if extra != 0 or tif != current['tif']:
+                        if group.get('option_session') == 'EXTENDED':
+                            from core.order_timing import extended_option_contract
+                            if not all(t.order.outsideRth is True for t in parents):
+                                raise ValueError('Working order trading hours changed; refresh the order')
+                            contract = extended_option_contract(conn, contract)
                         prices.extend(value for value in (current['tp'], current['sl']) if value)
                     rules = option_entry_price_rules(conn, contract, prices)
                     if not all(option_price_on_grid(value, rules) for value in prices):
@@ -1831,6 +1841,8 @@ class PaperChart:
                 else:
                     replacement = dict(action='submit', side=group['side'], entry_type=current['entry_type'],
                         entry=float(amount), quantity=int(quantity), tp=current['tp'] or None, sl=current['sl'] or None, tif=tif)
+                if group.get('option_session') == 'EXTENDED':
+                    replacement['option_session'] = 'EXTENDED'
                 self.perform(conn, account, cid, replacement, request_id, option_replacement=option_replacement)
             latest = self.group(account, cid)
             latest.pop('pending_edit', None)
@@ -2422,6 +2434,12 @@ class PaperChart:
                 conn.ib.cancelOrder(trade.order)
 
     def perform(self, conn, account, cid, body, request_id, *, option_replacement=None):
+        session = body.get('option_session', 'RTH')
+        if session not in ('RTH', 'EXTENDED'):
+            raise ValueError('Unknown option trading hours')
+        if session == 'EXTENDED' and (body.get('action') != 'submit' or body.get('entry_type') != 'LMT'
+                or body.get('mode') or any(body.get(leg) is not None for leg in ('tp', 'sl'))):
+            raise ValueError('Extended hours support standalone option limit entries only')
         from api.services.chart_position_recovery import guard
         guard(self, conn, account, cid)
         from api.services.chart_flat_recovery import latest, reconcile, active_old_order
@@ -2569,6 +2587,9 @@ class PaperChart:
         if body.get('entry_type') == 'STP' and (body.get('tif') == 'OVERNIGHT' or body.get('mode') == 'overnight_entry'):
             raise ValueError('OVT supports limit orders only; STP is unavailable')
         contract = option_replacement[0] if option_replacement else contracts.resolve(conn, cid)
+        if session == 'EXTENDED':
+            from core.order_timing import extended_option_contract
+            contract = extended_option_contract(conn, contract)
         if contract.secType not in ('STK','FUT','OPT'): raise ValueError('This contract supports chart viewing only')
         if body.get('action')!='submit':
             # Refresh canonical broker fields before copying an active order.
@@ -2756,6 +2777,8 @@ class PaperChart:
                 flat_predecessor['flat_predecessor'] = previous['ref']
             if contract.secType == 'FUT' or contract.secType == 'OPT' and (qty == 1 or not (tp is not None or sl is not None)):
                 group=dict(ids={},lots=[],side=side,ref='WheelPaper:'+request_id,tif=tif,**flat_predecessor)
+                if session == 'EXTENDED':
+                    group['option_session'] = session
                 aggregate = contract.secType == 'OPT' and tp is None and sl is None
                 self.add_lots(conn,account,cid,contract,group,1 if aggregate else int(qty),body['entry_type'],entry,tp,sl,
                               unit_quantity=int(qty) if aggregate else 1)
