@@ -40,17 +40,20 @@ class ChartHistory:
         contract = contracts.resolve(conn,cid)
         futures_rth = session == 'rth' and minutes < 1440 and cme_regular(contract)
         intraday_eight_rth = minutes == 480 and session == 'rth' and not futures_rth
+        stock_hour = (minutes == 60 and session == 'rth' and getattr(contract, 'secType', None) == 'STK'
+                      and getattr(contract, 'currency', None) == 'USD')
         # Match the initial 8h RTH snapshot: intraday trades at session open,
         # never midnight daily bars that survive as duplicate candles in panes.
         effective = minutes
         duration = '1 W' if effective<60 else '1 M' if effective<1440 else '1 Y' if effective==1440 else '5 Y' if effective==10080 else '10 Y'
         args = (contract, '' if recent else datetime.fromtimestamp(before,timezone.utc), '1 W' if recent else duration,
-                rth_source_size(minutes) if futures_rth else '30 mins' if intraday_eight_rth else sizes[effective], 'TRADES')
+                rth_source_size(minutes) if futures_rth else '30 mins' if intraday_eight_rth or stock_hour else sizes[effective], 'TRADES')
         # Background pages do not hold the HTTP/IB owner. Canceling a valid
         # cold read at eight seconds discards its bars and adds a 30s cooldown.
         kwargs = dict(useRTH=session=='rth' and not futures_rth, formatDate=2, keepUpToDate=False, timeout=30 if background else 8)
         def save(history, cached_at=None):
-            result = self.result(history, contract, cid, minutes, session, before, futures_rth or intraday_eight_rth)
+            result = self.result(history, contract, cid, minutes, session, before, futures_rth or intraday_eight_rth or stock_hour,
+                                 stock_hour=stock_hour)
             if result['bars']:
                 self.cache[key] = (time.monotonic() if cached_at is None else cached_at, result)
                 while len(self.cache)>64: self.cache.popitem(last=False)
@@ -91,7 +94,7 @@ class ChartHistory:
             return dict(empty, loading=True, retry_after=15)
 
     @staticmethod
-    def result(history, contract, cid, minutes, session, before, session_bars):
+    def result(history, contract, cid, minutes, session, before, session_bars, *, stock_hour=False):
         rows={}
         for bar in history:
             day=bar.date
@@ -107,11 +110,23 @@ class ChartHistory:
             else: continue
             values=[getattr(bar,f,None) for f in ('open','high','low','close')]
             if stamp is None or stamp>=before or any(not isinstance(v,(int,float)) or not math.isfinite(v) or v<=0 for v in values):continue
+            if stock_hour and stamp % 1800: continue
             o,h,l,c=values
             if l<=min(o,c)<=max(o,c)<=h:rows[int(stamp)]=dict(time=int(stamp),open=o,high=h,low=l,close=c)
         bars=sorted(rows.values(),key=lambda b:b['time'])
         if session_bars:
-            bars=aggregate(bars,minutes,windows_for_bars(bars,contract))
+            windows = windows_for_bars(bars,contract)
+            bars=aggregate(bars,minutes,windows)
+            if stock_hour:
+                # Match the live 09:30 hourly grid even when IB native hours
+                # start on the clock hour. Never fill a missing half with OHLC.
+                closes = {start//86400:end for start,end in windows}
+                cutoff = min(before,time.time())
+                def complete(bar):
+                    start = bar['time']
+                    end = min(start + 3600, closes[start//86400])
+                    return end <= cutoff and all(t in rows for t in range(start,end,1800))
+                bars = [bar for bar in bars if complete(bar)]
         result=dict(con_id=cid,interval=minutes,session=session,bars=bars,before=before,next_before=bars[0]['time'] if bars else None)
         return result
 

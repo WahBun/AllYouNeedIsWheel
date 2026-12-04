@@ -6,6 +6,28 @@ from datetime import datetime, timezone
 from api.services.chart_history import ChartHistory
 
 class HistoryTests(unittest.TestCase):
+    def test_stock_hourly_recent_and_manual_pages_match_rth_grid(self):
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo('America/New_York')
+        def stamp(day,h,m): return datetime(2026,11,day,h,m,tzinfo=zone)
+        contract = S(conId=7,secType='STK',currency='USD')
+        conn = Mock()
+        # Early close on Friday, then a Monday with a missing 10:00 half hour.
+        source = [stamp(27,9,30),stamp(27,10,0),stamp(27,12,30),stamp(27,13,0),
+                  stamp(30,9,30),stamp(30,10,30),stamp(30,11,0),stamp(30,11,30)]
+        conn.ib.reqHistoricalData.return_value = [
+            S(date=t,open=20+i,high=22+i,low=19+i,close=21+i) for i,t in enumerate(source)]
+        before=stamp(30,11,45).timestamp()
+        for recent in (True,False):
+            with patch('api.services.chart_history.contracts.resolve',return_value=contract), patch('time.time',return_value=before):
+                page=ChartHistory().page(conn,7,60,'rth',before,recent=recent)
+            call=conn.ib.reqHistoricalData.call_args
+            self.assertEqual(call.args[2:5],('1 W' if recent else '1 M','30 mins','TRADES'))
+            self.assertTrue(call.kwargs['useRTH'])
+            self.assertEqual([(b['time'],b['open'],b['high'],b['low'],b['close']) for b in page['bars']],
+                             [(source[i].timestamp(),20+i,22+j,19+i,21+j) for i,j in ((0,1),(2,2),(5,6))])
+        conn.ib.placeOrder.assert_not_called()
+
     def test_intraday_recent_rth_seed_preserves_session_and_manual_paging(self):
         from zoneinfo import ZoneInfo
         zone = ZoneInfo('America/New_York')

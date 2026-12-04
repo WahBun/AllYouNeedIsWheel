@@ -111,6 +111,11 @@ async function replay(browser, host, seed) {
       await frame.locator('[data-pane-maximize]').evaluate(button => button.click());
       await page.waitForSelector('#chart-grid:not(.pane-maximized)');
       assert.deepEqual(await times(), expectedTimes);
+      // The grid class changes before the chart's resize observer redraws the SVG.
+      await frame.waitForFunction(width => {
+        const rect=document.querySelector('[data-drawing="box-0"] > [fill]:not([fill="none"])');
+        return rect && Math.abs(rect.getBBox().width-width)<1;
+      }, warm.width, {timeout:3000});
       const restored = await geometry();
       assert.ok(Math.abs(restored.width - warm.width) < 1, 'Restored drawing width must match');
     }

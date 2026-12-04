@@ -13,10 +13,10 @@
   if(identity!==weekSeedKey){weekSeedKey=identity;weekSeedDone=false;weekSeedRetry=0;weekSeedReturned=false;rectangleHistoryRequested=false;}
   if(weekSeedDone||Date.now()<weekSeedRetry)return;
   weekSeedRetry=Date.now()+30000;
-  // A futures snapshot can contain old disk bars and just a few new trades.
-  // Let the recent week fill the space between them. Manual pages still end
-  // at the oldest loaded candle.
-  const before=p.security_type==='FUT'&&Number.isFinite(p.server_time)?Math.floor(p.server_time):previous[0].time;
+  // Recent history can fill sessions between old cached bars and the live tail.
+  // Manual paging still ends at the oldest loaded candle.
+  const stockHour=p.security_type==='STK'&&p.currency==='USD'&&p.session==='rth'&&p.interval===60;
+  const before=(p.security_type==='FUT'||stockHour)&&Number.isFinite(p.server_time)?Math.floor(p.server_time):previous[0].time;
   const body={con_id:p.con_id,before,interval:p.interval,session:p.session,recent:true};
   queueMicrotask(()=>window.webkit?.messageHandlers.historyRequest?.postMessage(body));
  }
