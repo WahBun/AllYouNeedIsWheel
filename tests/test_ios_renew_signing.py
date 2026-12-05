@@ -328,5 +328,134 @@ class RenewalTests(unittest.TestCase):
                 self.assertEqual(json.loads((root / "last-install.json").read_text())["commit"], "abc")
 
 
+    def test_three_app_partial_failure_names_target_and_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            run = state / 'run'
+            run.mkdir()
+            expiry = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+            phone = dict(builtApp=str(run/'Products/Debug-iphoneos/Wheel.app'), profileExpires=expiry,
+                         commit='abc', watch=dict(profileExpires=expiry))
+            pointer = dict(installState=str(run), profileExpires=expiry)
+            for failure in ('Watch', 'iPhone', 'WatchPointer', None):
+                with self.subTest(failure=failure):
+                    def install(name, *_):
+                        if name == failure:
+                            raise renew.RenewalError('Device connection — Unlock the device.')
+                    with patch.object(renew.Renewal, 'preflight'), patch.object(renew, 'wheel_packages', return_value=phone), \
+                         patch.object(renew, 'pointer_package', return_value=pointer), patch.object(renew, 'install_checked', side_effect=install) as send:
+                        self.assertEqual(renew.renew_three(self.config, state, run), int(bool(failure)))
+                    self.assertEqual([c.args[0] for c in send.call_args_list], ['Watch', 'iPhone', 'WatchPointer'])
+                    result = json.loads((run/'result.json').read_text())
+                    self.assertEqual(len(result['verifiedExpirations']), 2 if failure else 3)
+                    if failure:
+                        self.assertEqual(sum('Unlock' in item for item in result['apps'].values()), 1)
+
+    def test_remote_failure_keeps_mouse_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            pointer = dict(installState=tmp, profileExpires=(self.now + timedelta(days=7)).isoformat())
+            with patch.object(renew.Renewal, 'preflight'), patch.object(renew, 'github_revision', side_effect=renew.RenewalError('offline')), \
+                 patch.object(renew, 'pointer_package', return_value=pointer), patch.object(renew, 'install_checked') as install:
+                self.assertEqual(renew.renew_three(dict(self.config, watchDeviceUDID='WATCH'), state, state), 1)
+                self.assertEqual([c.args[0] for c in install.call_args_list], ['WatchPointer'])
+            result = json.loads((state/'result.json').read_text())
+            self.assertIn('GitHub source', result['apps']['iPhone Wheel'])
+            self.assertEqual(list(result['verifiedExpirations']), ['Apple Watch WatchPointer'])
+
+    def test_physical_build_uses_registered_watch_and_surfaces_xcode_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            def fail(args, **kw):
+                self.assertIn('platform=watchOS,id=WATCH', args)
+                self.assertNotIn('generic/platform=watchOS', args)
+                self.assertNotIn('install', args)
+                kw['log'].write_text('Xcode: error: Unable to communicate with Apple.')
+                raise renew.RenewalError('build failed')
+            with patch.object(renew, 'command', side_effect=fail):
+                with self.assertRaisesRegex(renew.RenewalError, 'communicate with Apple'):
+                    renew.physical_watch_build(run/'project', 'WheelWatch', {'deviceUDID':'WATCH'}, run)
+
+    def test_pointer_cache_requires_same_source_team_and_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root/'Watch/WatchPointer.xcodeproj'
+            project.mkdir(parents=True)
+            (project/'project.pbxproj').write_text('project')
+            source = project.parent/'Mouse.swift'
+            source.write_text('first')
+            package = root/'WatchPointer.app'
+            package.mkdir()
+            c = dict(self.config, watchDeviceUDID='WATCH', watchPointer=dict(project=str(project), bundleID='mouse.app'))
+            receipt = dict(teamID=c['teamID'], deviceUDID='WATCH', bundleID='mouse.app', builtApp=str(package),
+                           profileExpires=(datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
+                           source=renew.pointer_source(project))
+            path = root/'last-pointer-build.json'
+            path.write_text(json.dumps(receipt))
+            self.assertEqual(renew.pointer_package(c, root, root), receipt)
+            path.write_text(json.dumps(dict(receipt, deviceUDID='ANOTHER')))
+            with self.assertRaisesRegex(renew.RenewalError, 'another app or device'):
+                renew.pointer_package(c, root, root)
+            path.write_text(json.dumps(receipt))
+            source.write_text('second')
+            with patch.object(renew, 'ProfileRefresh', side_effect=renew.RenewalError('new build')):
+                with self.assertRaisesRegex(renew.RenewalError, 'new build'):
+                    renew.pointer_package(c, root, root)
+
+    def test_pointer_failure_cannot_turn_verified_wheel_pair_into_three_successes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            expiry = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+            wheel = dict(builtApp=str(state/'Products/Debug-iphoneos/Wheel.app'), profileExpires=expiry,
+                         commit='abc', watch=dict(profileExpires=expiry))
+            with patch.object(renew.Renewal, 'preflight'), patch.object(renew, 'wheel_packages', return_value=wheel), \
+                 patch.object(renew, 'pointer_package', side_effect=renew.RenewalError('Missing project')), patch.object(renew, 'install_checked'):
+                self.assertEqual(renew.renew_three(self.config, state, state), 1)
+            result = json.loads((state/'result.json').read_text())
+            self.assertEqual(len(result['verifiedExpirations']), 2)
+            self.assertIn('Missing project', result['apps']['Apple Watch WatchPointer'])
+
+
+    def test_recent_matching_profile_survives_source_rebuild_but_wrong_watch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root/'cache'
+            cache.mkdir()
+            old = cache/'recent.mobileprovision'
+            old.write_bytes(b'original')
+            expiry = datetime.now(timezone.utc) + timedelta(days=6, hours=22)
+            profile = dict(self.profile, UUID='recent', ExpirationDate=expiry,
+                           CreationDate=expiry - timedelta(days=7))
+            app = root/'Test.app'
+            app.mkdir()
+            (app/'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier=self.config['bundleID'])))
+            with patch.object(renew, 'read_profile', return_value=profile):
+                with renew.ProfileRefresh(self.config, root, expiry, [cache], reuse_recent=True) as ref:
+                    self.assertEqual(old.read_bytes(), b'original')
+                    self.assertEqual(renew.verify_signed_package(app, ref, datetime.now(timezone.utc)), expiry)
+                    with patch.object(renew, 'read_profile', return_value=dict(profile, ProvisionedDevices=['OTHER'])):
+                        with self.assertRaisesRegex(renew.RenewalError, 'device'):
+                            renew.verify_signed_package(app, ref, datetime.now(timezone.utc))
+
+    def test_non_cached_pointer_build_uses_its_own_project_and_verifies_signed_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root/'Watch/WatchPointer.xcodeproj'
+            project.mkdir(parents=True)
+            (project/'project.pbxproj').write_text('project')
+            c = dict(self.config, watchDeviceUDID='WATCH', watchPointer=dict(project=str(project), bundleID='mouse.app'))
+            expiry = datetime.now(timezone.utc) + timedelta(days=7)
+            with patch.object(renew, 'ProfileRefresh') as refresh, patch.object(renew, 'physical_watch_build') as build, \
+                 patch.object(renew, 'command') as verify_code, patch.object(renew, 'verify_signed_package', return_value=expiry) as verify_app:
+                receipt = renew.pointer_package(c, root, root)
+            self.assertEqual(build.call_args.args[:2], (project.resolve(), 'WatchPointer'))
+            self.assertEqual(build.call_args.args[2]['deviceUDID'], 'WATCH')
+            self.assertEqual(build.call_args.args[2]['bundleID'], 'mouse.app')
+            self.assertIn('--strict', verify_code.call_args.args[0])
+            self.assertEqual(str(verify_app.call_args.args[0]), receipt['builtApp'])
+            self.assertTrue(refresh.call_args.kwargs['reuse_recent'])
+            self.assertEqual(receipt, json.loads((root/'last-pointer-build.json').read_text()))
+
+
 if __name__ == "__main__":
     unittest.main()
