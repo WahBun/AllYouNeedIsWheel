@@ -48,6 +48,29 @@ device is unavailable, the signed packages are saved. Reopen the shortcut after
 reconnecting both devices. A retry can reuse a recent verified build and checks
 what each device already received.
 
+To include the standalone watch mouse app, add this optional entry to the same
+private configuration (use the locally preserved WatchPointer project and its
+existing signed watch bundle identifier):
+
+```json
+"watchPointer": {
+  "project": "/absolute/path/to/WatchPointer/Watch/WatchPointer.xcodeproj",
+  "bundleID": "YOUR_EXISTING_POINTER_BUNDLE_ID"
+}
+```
+
+With this entry, the existing **iPhone Renew** shortcut (and its SSH `renew`
+action) handles all three installations. Wheel is built from the configured
+GitHub branch. Both watch apps target the registered physical watch. The
+standalone mouse app is built from the configured local project. Its Mac
+receiver is untouched. Every result names the app and reports either its
+verified expiration or the failed step. An independent installation can
+finish even if another is blocked. Unlock or reconnect the affected device
+and tap the same shortcut again. Recent signed builds are reused for the same
+source and device. An installation is verified against the app location and
+profile UUID on that device. Per-run details are saved in `result.json`
+under `ios/.renewal/`. This mode does not launch the apps.
+
 The Pro must be awake and signed in to the macOS desktop with its Xcode account
 configured. Use `--build-only` for offline package preparation.
 
@@ -59,11 +82,10 @@ The lookup has a 20-second timeout and the fetch has a 120-second timeout.
 No system or Git proxy configuration is changed. The copy uses a unique project
 name to keep Xcode scripting results separate from open developer projects. It backs up only cached profiles
 matching each configured team, bundle ID and device, removes those copies, waits for Xcode to finish preparing a freshly issued profile, and calls
-Xcode's documented **Build** AppleScript interface. This avoids Xcode 27's CLI
+Xcode's documented **Build** AppleScript interface in the original Wheel-only configuration. The configuration with WatchPointer uses a physical watch destination for both builds. This avoids Xcode 27's CLI
 account lookup failure and reuse of a still-valid profile. Certificates, account
 credentials, other apps' profiles and the original project are untouched.
-A failed build restores the old cache; an interrupted run restores it and stops
-for inspection before another build. No automatic build retry occurs.
+A failed build restores the old cache. The three-app shortcut recovers interrupted profiles under the renewal lock. The original configuration stops after recovery for inspection. No automatic build retry occurs.
 
 Create the git-ignored `ios/Renew.local.json` on the Pro:
 
@@ -102,9 +124,7 @@ have the account and signing certificate configured. `--check` performs only
 read-only GitHub and Mac readiness checks. `--renew` is a compatibility alias for
 `--build-only`; neither installs anything.
 
-Success requires a verified code signature, the exact app/team/iPhone, a freshly
-issued profile with at least six days remaining, and an expiration later than
-all matching cached profiles and the previous build receipt. The result shows
+A new issuance must have a verified code signature, the correct app, team and device, at least six days remaining, and a later expiration than the previous profile. The three-app shortcut can also reuse the newest matching profile with at least six days left when rebuilding changed sources. The result shows
 each new expiration, the commit and the signed `.app` path. With a Watch configured, both embedded profiles must pass verification, including the Watch companion ID. The receipt records the embedded Watch app path. Omit `watchDeviceUDID` for iPhone-only renewal. Build-only mode leaves the packages ready for manual installation. Authentication failures still
 require action in Xcode; failures are never reported as a completed renewal.
 
