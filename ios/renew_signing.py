@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """User-triggered Xcode signing renewal. Default mode performs read-only checks."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -138,7 +138,7 @@ def validate_profile(profile, config, previous_expiry=None, now=None, started=No
 
 class ProfileRefresh:
     """Back up only this app's cached profile; restore it on any failed build."""
-    def __init__(self, config, run, previous_expiry=None, directories=None):
+    def __init__(self, config, run, previous_expiry=None, directories=None, reuse_recent=False):
         self.config, self.run = config, run
         self.previous = date(previous_expiry) if previous_expiry else None
         self.directories = directories if directories is not None else [
@@ -146,6 +146,8 @@ class ProfileRefresh:
             Path.home() / "Library/MobileDevice/Provisioning Profiles"]
         self.manifest = run / "profile-refresh.json"
         self.entries = []
+        self.reuse_recent = reuse_recent
+        self.reusable_profiles = set()
 
     @staticmethod
     def restore(manifest):
@@ -164,6 +166,7 @@ class ProfileRefresh:
         save_json(manifest, data)
 
     def __enter__(self):
+        recent = []
         backup_dir = self.run / "profile-backups"
         backup_dir.mkdir()
         for directory in self.directories:
@@ -172,6 +175,8 @@ class ProfileRefresh:
                 if not profile_matches(profile, self.config):
                     continue
                 expiry = date(profile["ExpirationDate"])
+                if self.reuse_recent and expiry >= datetime.now(UTC) + timedelta(days=6):
+                    recent.append((profile["UUID"], expiry))
                 self.previous = max(self.previous, expiry) if self.previous else expiry
                 blob = path.read_bytes()
                 backup = backup_dir / f"{len(self.entries)}.mobileprovision"
@@ -180,6 +185,11 @@ class ProfileRefresh:
                     raise RenewalError("Could not verify the original profile backup.")
                 self.entries.append(dict(original=str(path), backup=str(backup),
                                          sha256=hashlib.sha256(blob).hexdigest()))
+        # A source update or interrupted build can occur immediately after Apple
+        # issued a full-week profile. Reuse only the newest matching profile.
+        self.reusable_profiles = {uuid for uuid, expiry in recent if expiry == self.previous}
+        if self.reusable_profiles:
+            self.entries.clear()  # No cache file is being replaced for this target.
         # Persist every recovery location before removing any cached profile.
         save_json(self.manifest, dict(status="pending", profiles=self.entries))
         try:
@@ -217,13 +227,14 @@ def wait_for_fresh_profile(refresh, started, timeout=180):
     raise RenewalError("Xcode did not finish preparing a new signing profile. Check Signing & Capabilities; no build was started.")
 
 
-def recover_interrupted(state):
-    manifests = [*state.glob("*/profile-refresh.json"), *state.glob("*/watch/profile-refresh.json")]
+def recover_interrupted(state, stop=True):
+    manifests = [*state.glob("*/profile-refresh.json"), *state.glob("*/watch/profile-refresh.json"),
+                 *state.glob("*/pointer/profile-refresh.json")]
     pending = [p for p in manifests
                if json.loads(p.read_text()).get("status") == "pending"]
     for path in pending:
         ProfileRefresh.restore(path)
-    if pending:
+    if pending and stop:
         raise RenewalError("Restored signing profiles from an interrupted run. Check that Xcode is idle before running again.")
 
 
@@ -270,18 +281,23 @@ class Renewal:
         local_signing.chmod(0o600)
         started = datetime.now(UTC)
         with ExitStack() as stack:
-            phone = stack.enter_context(ProfileRefresh(self.config, self.run, previous_expiry))
+            phone = stack.enter_context(ProfileRefresh(self.config, self.run, previous_expiry, reuse_recent="watchPointer" in self.config))
             if self.watch:
                 watch_dir = self.run / "watch"
                 watch_dir.mkdir()
-                watch = stack.enter_context(ProfileRefresh(self.watch, watch_dir, watch_previous))
-            action = ["/usr/bin/osascript", str(source / "ios/renew_signing.applescript"),
-                      str(project), str(self.run / "build.log")]
-            command([*action, "prepare"], timeout=180, log=self.run / "xcode-prepare.log")
-            wait_for_fresh_profile(phone, started)
-            if self.watch:
-                wait_for_fresh_profile(watch, started)
-            command([*action, "build"], timeout=1320, log=self.run / "xcode-action.log")
+                watch = stack.enter_context(ProfileRefresh(self.watch, watch_dir, watch_previous, reuse_recent="watchPointer" in self.config))
+            if self.watch and "watchPointer" in self.config:
+                # This scheme builds the phone and embeds its companion. A generic
+                # destination can produce a watch profile that includes only the phone.
+                physical_watch_build(project, "WheelWatch", self.watch, self.run)
+            else:
+                action = ["/usr/bin/osascript", str(source / "ios/renew_signing.applescript"),
+                          str(project), str(self.run / "build.log")]
+                command([*action, "prepare"], timeout=180, log=self.run / "xcode-prepare.log")
+                wait_for_fresh_profile(phone, started)
+                if self.watch:
+                    wait_for_fresh_profile(watch, started)
+                command([*action, "build"], timeout=1320, log=self.run / "xcode-action.log")
             app = products / "Debug-iphoneos/Wheel.app"
             command(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
             expiry = verify_signed_package(app, phone, started)
@@ -301,11 +317,12 @@ def verify_signed_package(app, refresh, started, companion=None):
     if companion and info.get("WKCompanionAppBundleIdentifier") != companion:
         raise RenewalError("The embedded Watch app belongs to a different iPhone app.")
     profile = read_profile(app / "embedded.mobileprovision")
-    expiry = validate_profile(profile, refresh.config, refresh.previous, started=started)
+    reused = profile.get("UUID") in refresh.reusable_profiles and date(profile["ExpirationDate"]) == refresh.previous
+    expiry = validate_profile(profile, refresh.config, None if reused else refresh.previous, started=None if reused else started)
     save_json(refresh.run / "signing-verification.json", {
         "created": date(profile["CreationDate"]).isoformat(), "expires": expiry.isoformat(),
         "previousExpires": refresh.previous.isoformat() if refresh.previous else None,
-        "profileUUID": profile["UUID"], "codesignVerified": True})
+        "profileUUID": profile["UUID"], "codesignVerified": True, "reusedRecentProfile": reused})
     return expiry
 
 
@@ -333,36 +350,214 @@ def install_pair(receipt, state):
             raise RenewalError(f"Unlock the {name} and run the shortcut again to install the signed packages.")
     command(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
     for name, target in targets:
-        udid, bundle = target["deviceUDID"], target["bundleID"]
-        package = Path(target["builtApp"])
-        profile = read_profile(package / "embedded.mobileprovision")
-        identity = dict(target, teamID=receipt["teamID"])
-        if (not profile_matches(profile, identity) or date(profile["ExpirationDate"]) != date(target["profileExpires"])
-                or date(target["profileExpires"]) <= datetime.now(UTC)):
-            raise RenewalError(f"The signed {name} package does not match its build receipt.")
-        def installed_url():
-            result = device_result(run, name + "-apps", udid, ["info", "apps"], "--bundle-id", bundle)
-            return next((a["url"] for a in result["apps"] if a["bundleIdentifier"] == bundle), None)
-        def has_profile():
-            result = device_result(run, name + "-profiles", udid, ["profile", "list"],
-                                   "--type", "provisioning", "--search", profile["UUID"])
-            return any(str(p.get("uuid", "")).lower() == profile["UUID"].lower()
-                       for p in result["provisioningProfiles"])
-        before = installed_url()
-        entry = progress.setdefault(name, {"before": before})
-        if not (before and (before == entry.get("verifiedURL") or before != entry["before"]) and has_profile()):
-            entry["before"] = before
-            save_json(progress_path, progress)
-            result = device_result(run, name + "-install", udid, ["install", "app"], str(package))
-            path = next((a["installationURL"] for a in result["installedApplications"] if a["bundleID"] == bundle), None)
-            if not path or installed_url() != path or not has_profile():
-                raise RenewalError(f"The {name} installation has not been verified. Run the shortcut again to check it.")
-            before = path
-        entry["verifiedURL"] = before
-        save_json(progress_path, progress)
+        install_target(run, name, target, receipt["teamID"], progress_path, progress)
         print(f"{name} installation verified.", flush=True)
     save_json(state / "last-install.json", {"commit": receipt["commit"], "builtApp": str(app),
               "iPhoneExpires": receipt["profileExpires"], "watchExpires": watch["profileExpires"]})
+
+
+def install_target(run, name, target, team, progress_path, progress):
+    udid, bundle = target["deviceUDID"], target["bundleID"]
+    package = Path(target["builtApp"])
+    profile = read_profile(package / "embedded.mobileprovision")
+    identity = dict(target, teamID=team)
+    if (not profile_matches(profile, identity) or date(profile["ExpirationDate"]) != date(target["profileExpires"])
+            or date(target["profileExpires"]) <= datetime.now(UTC)):
+        raise RenewalError(f"The signed {name} package does not match its build receipt.")
+    def installed_url():
+        result = device_result(run, name + "-apps", udid, ["info", "apps"], "--bundle-id", bundle)
+        return next((a["url"] for a in result["apps"] if a["bundleIdentifier"] == bundle), None)
+    def has_profile():
+        result = device_result(run, name + "-profiles", udid, ["profile", "list"],
+                               "--type", "provisioning", "--search", profile["UUID"])
+        return any(str(p.get("uuid", "")).lower() == profile["UUID"].lower()
+                   for p in result["provisioningProfiles"])
+    with stage("Read installed app and signing profile"):
+        before = installed_url()
+        entry = progress.setdefault(name, {"before": before})
+        current = before and (before == entry.get("verifiedURL") or before != entry["before"]) and has_profile()
+    if not current:
+        entry["before"] = before
+        save_json(progress_path, progress)
+        with stage("Install signed app"):
+            result = device_result(run, name + "-install", udid, ["install", "app"], str(package))
+        with stage("Verify installed app and signing profile"):
+            path = next((a["installationURL"] for a in result["installedApplications"] if a["bundleID"] == bundle), None)
+            if not path or installed_url() != path or not has_profile():
+                raise RenewalError(f"The {name} installation has not been verified. Run the shortcut again to check it.")
+        before = path
+    entry["verifiedURL"] = before
+    save_json(progress_path, progress)
+
+
+@contextmanager
+def stage(label):
+    try:
+        yield
+    except (RenewalError, OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException) as exc:
+        raise RenewalError(f"{label} — {exc}") from exc
+
+
+def physical_watch_build(project, scheme, identity, run):
+    log = run / "physical-build.log"
+    try:
+        command(["/usr/bin/xcodebuild", "-project", str(project), "-scheme", scheme,
+                 "-configuration", "Debug", "-destination", "platform=watchOS,id=" + identity["deviceUDID"],
+                 "-destination-timeout", "40", "-derivedDataPath", str(run / "DerivedData"),
+                 "-allowProvisioningUpdates", "build"], timeout=1320, log=log)
+    except RenewalError as exc:
+        lines = log.read_text(errors="replace").splitlines() if log.exists() else []
+        reason = next((line.strip() for line in lines if "error:" in line.lower()), str(exc))
+        raise RenewalError(f"Xcode build for the paired watch failed. {reason} (log: {log})") from exc
+
+
+def cached_target(target, identity):
+    if target and any(target.get(k) != identity[k] for k in ("deviceUDID", "bundleID")):
+        raise RenewalError("Previous package belongs to another app or device. Check renewal settings.")
+    return bool(target and date(target["profileExpires"]) >= datetime.now(UTC) + timedelta(days=6)
+                and Path(target["builtApp"]).is_dir())
+
+
+def wheel_packages(config, state, run):
+    renewal = Renewal(config, run)
+    if not renewal.watch:
+        raise RenewalError("Set watchDeviceUDID in renewal settings.")
+    with stage("GitHub source"):
+        sha = github_revision(config)
+    path = state / "last-build.json"
+    old = json.loads(path.read_text()) if path.exists() else {}
+    if old and old.get("teamID") != config["teamID"]:
+        raise RenewalError("Previous Wheel signing team differs from the configured team.")
+    wc = old.get("watch", {})
+    phone_ready = cached_target(old, config)
+    watch_ready = cached_target(wc, renewal.watch)
+    if phone_ready and watch_ready and old.get("commit") == sha:
+        return old
+    with stage("Wheel signing and build"):
+        app, expiry, watch = renewal.build(sha, old.get("profileExpires", config.get("baselineProfileExpires")),
+                                          wc.get("profileExpires"))
+    receipt = {k: config[k] for k in ("teamID", "deviceUDID", "bundleID", "branch")}
+    receipt.update(commit=sha, profileExpires=expiry.isoformat(), builtApp=str(app),
+                   builtAt=datetime.now(UTC).isoformat(), watch=watch)
+    save_json(run / "build-receipt.json", receipt)
+    save_json(path, receipt)
+    return receipt
+
+
+def pointer_source(project):
+    # The preserved upstream Watch tree is local. Include code, assets and shared project settings.
+    definition = project / "project.pbxproj"
+    files = [definition]
+    files += sorted(p for p in project.parent.rglob("*") if p.is_file()
+                    and p != definition and p.name != ".DS_Store"
+                    and not {"xcuserdata", ".git", "build", "DerivedData"}.intersection(p.relative_to(project.parent).parts))
+    digest = hashlib.sha256()
+    for p in files:
+        digest.update(str(p.relative_to(project.parent)).encode() + b"\x00" + hashlib.sha256(p.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def pointer_package(config, state, run):
+    settings = config["watchPointer"]
+    project = Path(settings["project"]).expanduser().resolve()
+    bundle = settings["bundleID"]
+    watch = Renewal(config, run).watch
+    if not watch or not bundle or bundle in (config["bundleID"], watch["bundleID"]):
+        raise RenewalError("Configure a distinct WatchPointer bundle and the paired Apple Watch.")
+    identity = dict(watch, bundleID=bundle)
+    with stage("WatchPointer source"):
+        if project.name != "WatchPointer.xcodeproj" or not (project / "project.pbxproj").is_file():
+            raise RenewalError("WatchPointer.xcodeproj was not found at its configured location.")
+        source = pointer_source(project)
+    path = state / "last-pointer-build.json"
+    old = json.loads(path.read_text()) if path.exists() else {}
+    if old and old.get("teamID") != identity["teamID"]:
+        raise RenewalError("Previous WatchPointer signing team differs from the configured team.")
+    if cached_target(old, identity) and source == old.get("source"):
+        return old
+    out = run / "pointer"
+    out.mkdir()
+    started = datetime.now(UTC)
+    with stage("WatchPointer signing and build"), ProfileRefresh(identity, out, old.get("profileExpires"), reuse_recent=True) as refresh:
+        physical_watch_build(project, "WatchPointer", identity, out)
+        app = out / "DerivedData/Build/Products/Debug-watchos/WatchPointer.app"
+        command(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
+        expiry = verify_signed_package(app, refresh, started)
+        if pointer_source(project) != source:
+            raise RenewalError("WatchPointer sources changed during the build. Tap again.")
+    receipt = {k: identity[k] for k in ("teamID", "bundleID", "deviceUDID")}
+    receipt.update(source=source, builtApp=str(app), profileExpires=expiry.isoformat(), installState=str(out))
+    save_json(path, receipt)
+    return receipt
+
+
+def install_checked(name, target, team, directory, companion=None):
+    app = Path(target["builtApp"])
+    with stage("Signed package verification"):
+        info = plistlib.loads((app / "Info.plist").read_bytes())
+        if info["CFBundleIdentifier"] != target["bundleID"] or (companion and info.get("WKCompanionAppBundleIdentifier") != companion):
+            raise RenewalError("Unexpected application or Watch companion.")
+        command(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)])
+    with stage("Device connection (keep the device unlocked and near the Mac)"):
+        lock = device_result(directory, name + "-lock", target["deviceUDID"], ["info", "lockState"])
+        if lock.get("passcodeRequired") is not False or lock.get("unlockedSinceBoot") is not True:
+            raise RenewalError("Unlock the device and tap the shortcut again.")
+    with stage("Installation and on-device verification"):
+        progress_path = directory / "installation.json"
+        progress = json.loads(progress_path.read_text()) if progress_path.exists() else {}
+        install_target(directory, name, target, team, progress_path, progress)
+
+
+def renew_three(config, state, run):
+    names = ("iPhone Wheel", "Apple Watch Wheel", "Apple Watch WatchPointer")
+    results = {n: "Not started" for n in names}
+    verified = {}
+    def report():
+        save_json(run / "result.json", {"apps": results, "verifiedExpirations": verified})
+    def install(label, name, target, directory, companion=None):
+        try:
+            install_checked(name, target, config["teamID"], directory, companion)
+            verified[label] = target["profileExpires"]
+            results[label] = f"Installed and verified. Expires {date(target['profileExpires']).astimezone():%Y-%m-%d %H:%M %Z}."
+        except RenewalError as exc:
+            results[label] = str(exc)
+        report()
+    report()
+    try:
+        with stage("Mac signing setup"):
+            recover_interrupted(state, stop=False)
+            Renewal(config, run).preflight()
+        try:
+            with stage("Wheel packages"):
+                wheel = wheel_packages(config, state, run)
+            directory = Path(wheel["builtApp"]).parents[2]
+            install(names[1], "Watch", wheel["watch"], directory, config["bundleID"])
+            install(names[0], "iPhone", wheel, directory)
+            if all(n in verified for n in names[:2]):
+                save_json(state / "last-install.json", dict(commit=wheel["commit"], builtApp=wheel["builtApp"],
+                          iPhoneExpires=verified[names[0]], watchExpires=verified[names[1]]))
+        except RenewalError as exc:
+            for n in names[:2]:
+                if n not in verified:
+                    results[n] = str(exc)
+        try:
+            with stage("WatchPointer package"):
+                pointer = pointer_package(config, state, run)
+            install(names[2], "WatchPointer", pointer, Path(pointer["installState"]))
+        except RenewalError as exc:
+            results[names[2]] = str(exc)
+    except RenewalError as exc:
+        for n in names:
+            if results[n] == "Not started":
+                results[n] = str(exc)
+    report()
+    print(f"{len(verified)}/3 installations verified.")
+    for name in names:
+        print(f"{name}: {results[name]}")
+    if len(verified) != 3:
+        print(f"Fix the reported issue and tap again. Run details: {run}")
+        return 1
+    return 0
 
 
 def main(argv=None):
@@ -385,6 +580,8 @@ def main(argv=None):
             except BlockingIOError as exc:
                 raise RenewalError("Another renewal is already running.") from exc
             run = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=state))
+            if args.shortcut and "watchPointer" in config:
+                return renew_three(config, state, run)
             if args.renew or args.build_only or args.shortcut:
                 recover_interrupted(state)
             sha = github_revision(config)
