@@ -106,7 +106,7 @@ def main():
 
     # The installed 60-second LaunchAgent also relaunches us after an exit.
     # Keep its single worker responsive between broker probes; never hold the lock while sleeping.
-    sources = [Path(__file__), Path(sessions.__file__), sessions.SCRIPT, Path(__file__).with_name('docker_watchdog.py')]
+    sources = [Path(__file__), Path(sessions.__file__), Path(sessions.gateway_dialogs.__file__), sessions.SCRIPT, Path(__file__).with_name('docker_watchdog.py')]
     initial = [p.stat().st_mtime_ns for p in sources]
     while True:
         started = time.monotonic()

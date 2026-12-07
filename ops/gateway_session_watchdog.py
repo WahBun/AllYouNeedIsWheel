@@ -9,6 +9,7 @@ import re
 import time
 from zoneinfo import ZoneInfo
 
+from ops import gateway_dialogs
 from ops.docker_watchdog import run, save
 
 DOCKER = os.environ.get('WHEEL_DOCKER_CLI', '/usr/local/bin/docker')
@@ -115,11 +116,26 @@ def inspect_sessions(cid):
     return {m: tuple(row) for m, row in session_rows(cid, 'observe', 3).items()}
 
 
+def auth_readings(readings, phases, local, counts, previous):
+    """Native prompts override a local API clock. A generic dialog never authorizes a restart."""
+    result = readings.copy()
+    for mode, (process, phase) in phases.items():
+        pid = local.get(mode, ['none'])[0]
+        if phase in ('key', 'reauth'):
+            result[mode] = 'login_required'
+        elif (process == 'running' and pid.isdecimal() and counts is not None
+              and counts.get(pid, 0) > 1):
+            result[mode] = 'gateway_dialog_open'
+        elif counts is None and previous.get(mode) == 'gateway_dialog_open':
+            result[mode] = 'gateway_dialog_open'
+    return result
+
+
 def maintenance(now):
     et = datetime.fromtimestamp(now, ZoneInfo('America/New_York'))
     minute = et.hour * 60 + et.minute
     # Native 23:45 restart, North American nightly reset and Sunday reauthentication.
-    if et.weekday() == 6 and minute < 120:
+    if et.weekday() == 6 and (minute < 120 or 7 * 60 + 29 <= minute < 7 * 60 + 35):
         return 'weekly'
     if minute >= 23 * 60 + 40 or minute < (120 if et.weekday() == 5 else 110):
         return 'scheduled'
@@ -127,6 +143,13 @@ def maintenance(now):
 
 
 def decision(mode, status, process, phase, incident, now, planned):
+    if status in ('gateway_dialog_open', 'login_required'):
+        incident.pop('outage_since', None)
+        incident.pop('sample_at', None)
+        if status == 'login_required':
+            incident['await_login'] = True
+            return 'waiting_for_login'
+        return status
     if status == 'healthy':
         incident.clear()
         return 'healthy'
@@ -238,6 +261,9 @@ def check(path, check_only=False, *, scheduled=False):
         if target() != current:
             return None
         now = time.time()
+        details = {m: tuple(rows.get(m, ('unknown', 'unknown'))[:2]) for m in PORTS}
+        counts = gateway_dialogs.window_counts(DOCKER, cid) if local else None
+        readings = auth_readings(readings, details, local, counts, state.get('status', {}))
         healthy = all(readings.get(m) == 'healthy' for m in PORTS)
         if healthy:
             state['startup_complete'] = True
@@ -246,9 +272,9 @@ def check(path, check_only=False, *, scheduled=False):
         if not planned and not state.get('startup_complete') and now - started < 300:
             planned = 'starting'
 
-        details = {m: tuple(rows.get(m, ('unknown', 'unknown'))[:2]) for m in PORTS}
         choices = classify_sessions(state, readings, rows, planned, time.monotonic())
-        history_ready = healthy and not planned and all(d == ('running', 'complete') for d in details.values())
+        history_ready = (healthy and counts is not None and not planned
+                         and all(d == ('running', 'complete') for d in details.values()))
         if check_only:
             print('Gateway sessions:', ' '.join(f'{m}={choices[m]}' for m in PORTS))
             if history_ready:
@@ -264,10 +290,14 @@ def check(path, check_only=False, *, scheduled=False):
             # Re-sample immediately. Do not dispatch against a replacement container or a recovered session.
             confirm = asyncio.run(probes())
             detail = inspect_sessions(cid)
-            same_processes = local == session_rows(cid, 'local-status', 3)
+            latest_local = session_rows(cid, 'local-status', 3)
+            latest_counts = gateway_dialogs.window_counts(DOCKER, cid) if latest_local else None
+            confirm = auth_readings(confirm, detail, latest_local, latest_counts, choices)
+            same_processes = bool(local) and local == latest_local
             if target() != current:
                 return None
-            if same_processes and confirm == readings and detail == details and not maintenance(time.time()):
+            if (same_processes and latest_counts is not None and confirm == readings
+                    and detail == details and not maintenance(time.time())):
                 last_attempt = state.get(action + '_last_attempt', 0)
                 if now - last_attempt < 1800:
                     choices[action] = 'cooldown'

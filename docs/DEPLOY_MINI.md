@@ -95,3 +95,30 @@ The private **Wheel Backend** shortcut offers deployment and restart-only branch
 See [shortcut setup](BACKEND_SHORTCUT.md). This route performs the GitHub fetch on
 Mini and does not require Pro to be awake. It checks Mini's worktree; the Pro CLI
 checks both worktrees. Neither route commits unreviewed local changes.
+
+## Dual Gateway weekly login
+
+The managed dual Gateway uses New York time. It keeps the daily 23:45
+auto-restart and schedules an IBC cold restart on Sundays at 07:30 for each
+session (19:30 in Beijing during US daylight time, 20:30 in winter).
+Live still requires the account holder to approve IB Key. A timed-out
+challenge is not automatically retried.
+
+Deploying the repository does not change the environment of a running
+container. Apply the updated dual Compose configuration during an authorized
+Gateway maintenance window. A plain Docker restart retains the old environment.
+After the container is recreated, verify just the three settings below in
+each generated IBC configuration (do not print the complete files).
+
+```sh
+docker exec wheel-gateway-dual bash -c 'for mode in live paper; do
+  echo "$mode"
+  grep -E "^(ColdRestartTime|AutoRestartTime|ReloginAfterSecondFactorAuthenticationTimeout)=" "${IBC_INI}_$mode"
+done'
+```
+
+Expect `07:30`, `11:45 PM` and `no` for the respective settings.
+The session watchdog reports `gateway_dialog_open` when the same verified
+Gateway JVM has an extra visible Gateway window. It cannot tell what the
+dialog says. Inspect that session before taking action. `waiting_for_login`
+does not establish that a notification was delivered to a phone.
