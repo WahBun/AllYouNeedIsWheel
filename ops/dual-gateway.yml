@@ -15,6 +15,9 @@ services:
       TWOFA_DEVICE: "IB Key"
       # Reapply the saved restart preference after image/container upgrades.
       AUTO_RESTART_TIME: "11:45 PM"
+      # IBC interprets the Sunday cold restart using the local JVM time zone.
+      TZ: America/New_York
+      TWS_COLD_RESTART: "07:30"
       AUTO_LOGOFF_TIME: ""
       TWOFA_TIMEOUT_ACTION: exit
       RELOGIN_AFTER_TWOFA_TIMEOUT: "no"

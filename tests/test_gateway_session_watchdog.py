@@ -69,6 +69,10 @@ class GatewaySessionTests(unittest.TestCase):
         self.details = {'paper': ('running', 'complete'), 'live': ('running', 'complete')}
         self.planned = None
         self.local = {'live': ['22', 'open'], 'paper': ['44', 'open']}
+        self.windows = {'22': 1, '44': 1}
+        stub = patch.object(w.gateway_dialogs, 'window_counts', side_effect=lambda *_: self.windows)
+        stub.start()
+        self.addCleanup(stub.stop)
         self.login = {m: ['2026-11-18T08:00:00', '-'] for m in w.PORTS}
         for name, fake in [
             ('target', lambda: self.generation),
@@ -293,7 +297,57 @@ class GatewaySessionTests(unittest.TestCase):
         self.assertEqual(st['status']['live'], 'observing')
         self.assertTrue(st['paper']['attempted'])
 
+    def test_native_modal_overrides_clock_then_recovers_without_dispatch(self):
+        self.windows = {'22': 2, '44': 2}
+        self.readings['paper'] = 'unknown'
+        self.assertIsNone(self.tick())
+        self.assertEqual(json.loads(self.state.read_text())['status'],
+                         dict.fromkeys(w.PORTS, 'gateway_dialog_open'))
+        self.windows = None
+        self.tick()
+        self.assertEqual(json.loads(self.state.read_text())['status']['live'], 'gateway_dialog_open')
+        self.windows = {'22': 1, '44': 2}
+        self.tick()
+        self.assertEqual(json.loads(self.state.read_text())['status'],
+                         {'live': 'healthy', 'paper': 'gateway_dialog_open'})
+        self.windows['44'] = 1
+        self.readings['paper'] = 'healthy'
+        self.assertIsNotNone(self.tick())
+        w.recover.assert_not_called()
+
+    def test_live_key_overrides_clock_and_does_not_clear_incident(self):
+        self.details['live'] = ('running', 'key')
+        self.readings['paper'] = 'offline'
+        self.tick(8)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state['status']['live'], 'waiting_for_login')
+        self.assertTrue(state['live']['await_login'])
+        self.assertNotIn('last_login', state['login_history']['live'])
+        w.recover.assert_not_called()
+
+    def test_peer_dialog_or_unavailable_display_at_dispatch_stops_recovery(self):
+        for final_counts in ({'44': 2}, None):
+            self.readings['live'] = 'offline'
+            self.tick(5)
+            with patch.object(w.gateway_dialogs, 'window_counts', side_effect=[self.windows, final_counts]):
+                self.tick()
+            w.recover.assert_not_called()
+            self.readings['live'] = 'healthy'
+            self.tick()
+
+
 class GatewayTargetTests(unittest.TestCase):
+    def test_native_sunday_time_in_both_seasons(self):
+        schedule = (w.SCRIPT.parent / 'dual-gateway.yml').read_text()
+        for setting in ('TWS_COLD_RESTART: "07:30"', 'TZ: America/New_York', 'TIME_ZONE: America/New_York',
+                        'AUTO_RESTART_TIME: "11:45 PM"', 'RELOGIN_AFTER_TWOFA_TIMEOUT: "no"'):
+            self.assertIn(setting, schedule)
+        for utc in ('2026-07-05T11:30:00+00:00', '2026-12-13T12:30:00+00:00'):
+            now = datetime.fromisoformat(utc).timestamp()
+            self.assertEqual(w.maintenance(now), 'weekly')
+            self.assertIsNone(w.maintenance(now + 86400))
+            self.assertIsNone(w.maintenance(now + 300))
+
     def test_exact_identity_with_managed_live_accounts(self):
         self.assertTrue(w.matches_account('live', 'U1', ['U2', 'U1']))
         self.assertFalse(w.matches_account('live', 'U1', ['DU2', 'U1']))
