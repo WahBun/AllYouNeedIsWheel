@@ -253,13 +253,23 @@ enum TradeRules {
         return price >= bid && price <= ask && aligned(price) ? price : nil
     }
 
+    static func joinQuote(_ side: String, packet: [String: Any], conID: Int, epoch: String?, received: Date?, now: Date = .now) -> Double? {
+        guard ["bid", "ask"].contains(side), let epoch, !epoch.isEmpty, packet["account_epoch"] as? String == epoch,
+              packet["con_id"] as? Int == conID, let received, (0..<3).contains(now.timeIntervalSince(received)),
+              let server = packet["server_time"] as? Double, server.isFinite, let expires = packet["quote_expires_at"] as? Double,
+              expires.isFinite, server + now.timeIntervalSince(received) < expires,
+              let value = packet[side] as? Double, value.isFinite, value > 0 else { return nil }
+        if let bid = packet["bid"] as? Double, let ask = packet["ask"] as? Double, bid > 0, ask > 0, bid > ask { return nil }
+        return value
+    }
+
     static func chartQuantityLimit(securityType: String, state: [String: Any]) -> Int {
         state["live_initial_scope"] as? Bool == true ? 1 : securityType == "STK" ? 1000 : 10
     }
 
-    static func liveChartManagementRequest(_ incoming: [String: Any], state: [String: Any], packet: [String: Any], conID: Int, epoch: String?, received: Date?, now: Date = .now) throws -> [String: Any] {
+    static func liveChartManagementRequest(_ incoming: [String: Any], state: [String: Any], packet: [String: Any], conID: Int, epoch: String?, received: Date?, now: Date = .now, terminalChart: Bool = false) throws -> [String: Any] {
         let useMid = ["OPT", "STK"].contains(packet["security_type"] as? String ?? "")
-        guard useMid || state["live_chart_scope"] as? Bool == true || state["live_options_scope"] as? Bool == true || state["live_initial_scope"] as? Bool == true,
+        guard useMid || (terminalChart && incoming["action"] as? String == "close" && packet["security_type"] as? String == "FUT") || state["live_chart_scope"] as? Bool == true || state["live_options_scope"] as? Bool == true || state["live_initial_scope"] as? Bool == true,
               let action = incoming["action"] as? String, ["add", "trim", "close"].contains(action) else { return incoming }
         guard let position = state["position"] as? Double, position.isFinite, position != 0,
               let ref = state["order_ref"] as? String, !ref.isEmpty,
@@ -292,7 +302,12 @@ enum TradeRules {
             throw AppError.message("Wait for a fresh quote for this account and contract.")
         }
         var price = quote
-        if useMid {
+        let optionClose = terminalChart && action == "close" && packet["security_type"] as? String == "OPT" && body["source"] as? String != "sl-drag-mid"
+        if optionClose {
+            let rules = (packet["price_rules"] as? [[String: Double]] ?? []).sorted { ($0["low"] ?? 0) > ($1["low"] ?? 0) }
+            guard let step = rules.first(where: { ($0["low"] ?? 0) <= price })?["increment"], step.isFinite, step > 0,
+                  abs(price / step - (price / step).rounded()) < 1e-7 else { throw AppError.message("Waiting for a valid option quote on the contract price grid.") }
+        } else if useMid {
             let mid = bid + (ask - bid) / 2
             let buy = action == "add" ? position > 0 : position < 0
             let rules = (packet["price_rules"] as? [[String: Double]] ?? []).filter { ($0["low"]?.isFinite ?? false) && ($0["increment"]?.isFinite ?? false) && ($0["increment"] ?? 0) > 0 }.sorted { ($0["low"] ?? 0) > ($1["low"] ?? 0) }

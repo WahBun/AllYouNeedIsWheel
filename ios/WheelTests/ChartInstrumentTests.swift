@@ -125,7 +125,8 @@ final class ChartInstrumentTests: XCTestCase {
     func testOptionSelectionResolvesExactIdentityAndRejectsMismatch() async {
         let model = ChartInstrumentSearch(); model.query = "tsll"; model.options = true
         await model.loadDates(read: read)
-        XCTAssertEqual(model.strike, 11)
+        XCTAssertNil(model.strike)
+        model.strike = 11
         XCTAssertEqual(model.expiration, "20261120")
         XCTAssertTrue(model.canOpen)
         var exactQuery: [String: String] = [:]
@@ -135,10 +136,27 @@ final class ChartInstrumentTests: XCTestCase {
         }
         XCTAssertEqual(result?.id, 899193475)
         XCTAssertEqual(exactQuery, ["type": "OPT", "q": "TSLL", "expiration": "20261120", "right": "C", "strike": "11.0"])
-        model.right = "P"; model.invalidate(clearDates: false); await model.loadStrikes(read: read)
+        model.right = "P"; model.invalidate(clearDates: false); await model.loadStrikes(read: read); model.strike = 11
         let wrong = await model.resolve(read: read)
         XCTAssertNil(wrong)
         XCTAssertEqual(model.message, "Exact contract unavailable. Choose another contract.")
+    }
+    func testExactOptionSymbolBypassesStockSearchAndRejectsAnotherContract() async {
+        let model = ChartInstrumentSearch()
+        for side in ["C", "P"] {
+            model.query = "TSLL  261120" + side + "00011500"
+            let match = exact.merging(["right": side, "strike": 11.5]) { _, new in new }
+            await model.search { _, items in
+                let q = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+                XCTAssertEqual(q, ["type": "OPT", "q": "TSLL", "expiration": "20261120", "right": side, "strike": "11.5"])
+                return ["contracts": [match]]
+            }
+            XCTAssertEqual(model.results.map(\.id), [899193475])
+            for candidates in [[match, match], [exact]] {
+                await model.search { _, _ in ["contracts": candidates] }
+                XCTAssertTrue(model.results.isEmpty)
+            }
+        }
     }
     func testChangedQueryDiscardsLateDates() async {
         let model = ChartInstrumentSearch(); model.query = "TSLL"
@@ -172,7 +190,7 @@ final class ChartInstrumentTests: XCTestCase {
             XCTAssertFalse(model.busy); XCTAssertNotNil(model.message)
             if options { await model.loadDates(read: self.read) } else { await model.search(read: self.read) }
             XCTAssertFalse(model.busy)
-            if options { XCTAssertTrue(model.canOpen) } else { XCTAssertEqual(model.results.first?.id, 899193475) }
+            if options { XCTAssertNil(model.strike); XCTAssertFalse(model.strikes.isEmpty) } else { XCTAssertEqual(model.results.first?.id, 899193475) }
             model.invalidate(); model.query = "  \n "
             if options { await model.loadDates(read: duplicate) } else { await model.search(read: duplicate) }
             XCTAssertEqual(requests, 1)
@@ -190,10 +208,10 @@ final class ChartInstrumentTests: XCTestCase {
         XCTAssertEqual(model.results.first?.id, 899193475)
         XCTAssertFalse(model.busy); XCTAssertNil(model.message)
     }
-    func testPriceUnavailableRequiresManualStrikeAndFavoriteKeepsID() async {
+    func testManualStrikeRequiresNoPriceRequestAndFavoriteKeepsID() async {
         let model = ChartInstrumentSearch(); model.query = "TSLL"
         await model.loadDates { path, items in
-            if path.hasSuffix("stock-price") { throw URLError(.timedOut) }
+            XCTAssertFalse(path.hasSuffix("stock-price"))
             return try await self.read(path, items)
         }
         XCTAssertNil(model.strike); XCTAssertFalse(model.canOpen)

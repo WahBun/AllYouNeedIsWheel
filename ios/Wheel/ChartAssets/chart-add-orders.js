@@ -232,9 +232,14 @@
  }
  function syncBrokerLines(config){
   const grouped=new Map();
-  for(const order of config.paper?.broker_pending_orders||[]){
+  const orders=(config.paper?.broker_pending_orders||[]).flatMap(order=>{
+   if(!config.display?.terminalSingleChart||order.order_type!=='STP LMT'||!(order.limit_price>0))return [order];
+   // External orders are visible under their IB identity. The extra line is display-only.
+   return [{...order,pricePart:'STP'},{...order,pricePart:'LMT',price:order.limit_price,editable:false,cancelable:false}];
+  });
+  for(const order of orders){
    // Aggregate presentation only; editable orders retain their exact identity.
-   const id=order.editable||order.cancelable?brokerIdentity(order):JSON.stringify([order.action,order.order_type,order.price,order.chart_role||'']);
+   const id=order.editable||order.cancelable?brokerIdentity(order):JSON.stringify([order.action,order.order_type,order.price,order.chart_role||'',...(order.pricePart?[order.pricePart]:[])]);
    const prior=grouped.get(id);
    if(prior){prior.quantity+=order.quantity;prior.members.push(order);}
    else grouped.set(id,{...order,displayId:id,members:[order]});
@@ -248,7 +253,7 @@
    if(!row){const badge=document.createElement('div');badge.className='broker-order-label';badge.style.cssText='position:absolute;z-index:6;padding:0;border:1px solid;border-radius:4px;font:600 11px -apple-system;display:flex;align-items:center';document.body.append(badge);row={line:series.createPriceLine(options),badge};brokerLines.set(id,row);}
    row.line.applyOptions(options);row.price=order.price;row.badge.style.color=color;row.badge.style.background=darkAppearance?'#20242a':'#f4f5f3';row.badge.replaceChildren();
    const role={tp:'TP',sl:'SL',trim:'Trim',close:'Close',entry:order.action}[order.chart_role]||(order.order_type?.startsWith('STP')?'Stop':'Limit');
-   const label=document.createElement('span');label.textContent=`${role} · ${order.action} ${order.quantity} @ ${priceText(order.price)}`;label.style.padding='3px 7px';row.badge.append(label);
+   const label=document.createElement('span');label.textContent=`${role}${order.pricePart?" "+order.pricePart:""} · ${order.action} ${order.quantity} @ ${priceText(order.price)}`;label.style.padding='3px 7px';row.badge.append(label);
    row.badge.title=order.members.map(o=>`#${o.order_id} · ${o.quantity} · ${o.status}`).join('\n');
    for(const [cancel,allowed] of [[false,order.editable],[true,order.cancelable]])if(allowed){const button=document.createElement('button');button.textContent=cancel?'×':'…';button.setAttribute('aria-label',cancel?'Cancel pending order':'Edit pending order');button.style.cssText='color:inherit;background:transparent;border:0;border-left:1px solid;padding:5px 9px;cursor:pointer';button.disabled=!paperConfig.enabled||paperConfig.busy;button.onpointerdown=e=>e.stopPropagation();button.onclick=()=>brokerEdit(order.members[0],cancel);row.badge.append(button);}
   }

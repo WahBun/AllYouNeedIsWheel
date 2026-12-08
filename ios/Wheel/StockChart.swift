@@ -23,7 +23,7 @@ struct ChartPacketDelivery {
         var result = packet
         let revision = packet["history_revision"] as? Int ?? 0
         if let next = packet["sequence"] as? Int {
-            let key = "\(packet["stream_id"] ?? "")-\(packet["con_id"] ?? "")-\(packet["generation"] ?? "")-\(packet["interval"] ?? "")-\(packet["session"] ?? "")"
+            let key = "\(packet["account_epoch"] ?? "")-\(packet["stream_id"] ?? "")-\(packet["con_id"] ?? "")-\(packet["generation"] ?? "")-\(packet["interval"] ?? "")-\(packet["session"] ?? "")"
             if next == sequence && key == streamKey && revision == historyRevision { return [:] }
             if key == streamKey && next == sequence + 1 && revision == historyRevision && packet["mode"] as? String == "delta" {
                 result["bars"] = packet["changed_bars"] ?? []
@@ -393,6 +393,7 @@ struct StockChartView: View {
     @State private var showQuantityEditor = false
     @State private var quantityDraft = "1"
     @State private var editSnapshot: [[String: Any]] = []
+    @State private var editOriginal: [String: Any]?
     @State private var editOrderRef = ""
     @State private var editTIF = "DAY"
     @State private var previewTIF = "DAY"
@@ -406,7 +407,8 @@ struct StockChartView: View {
         quantityDraft = String(Int(paperState["quantity"] as? Double ?? (paperState["orders"] as? [[String: Any]])?.first(where: { $0["role"] as? String == "entry" })?["quantity"] as? Double ?? validQuantity))
         editSnapshot = paperState["edit_snapshot"] as? [[String: Any]] ?? []
         editOrderRef = paperState["order_ref"] as? String ?? ""
-        editTIF = paperState["tif"] as? String ?? "DAY"
+        editOriginal = paperState["original_entry"] as? [String: Any]
+        editTIF = (editOriginal?["expected"] as? [String: Any])?["tif"] as? String ?? paperState["tif"] as? String ?? "DAY"
         confirmRemoveProtection = false
         editPrice = String(paperState["entry"] as? Double ?? validEntry)
     }
@@ -539,6 +541,8 @@ struct StockChartView: View {
     private var tradingAccountLabel: String { paperState["account_mode"] as? String == "live" ? "Live" : "Paper" }
     private func applyPaperState(_ state: [String: Any]) {
         paperState = state
+        if let original = state["original_entry"] as? [String: Any], let terms = original["expected"] as? [String: Any],
+           let tif = terms["tif"] as? String { paperState["tif"] = tif }
         if liveInitialScope { quantity = "1"; entryType = "LMT" }
         paperReceived = .now
         if let message = paperMessage, !message.contains("Confirming order outcome"),
@@ -546,13 +550,39 @@ struct StockChartView: View {
         if state["active"] as? Bool == true {
             if let size = state["position"] as? Double, size != 0 { quantity = String(Int(abs(size))) }
             if let type = state["entry_type"] as? String { entryType = type }
-            if let tif = state["tif"] as? String { previewTIF = tif }
+            if let tif = paperState["tif"] as? String { previewTIF = tif }
         }
         if state["active"] as? Bool == true, let price = state["entry"] as? Double, price > 0 { entryReference = .broker(price) }
         if let completion = ChartOrderCompletion.key(state) {
             let identity = "\(store.address)-\(chartID ?? 0)-\(completion)"
             if completedPaperOrders.insert(identity).inserted { entry = "0"; beApplied = false }
         }
+    }
+    private func confirmPositionReview(_ review: PositionReview) {
+        guard !tradingLocked, chartID == review.cid, store.address == review.base,
+              selectedOrderGroup == review.group, store.trading.accountEpoch == review.epoch,
+              paperState["order_ref"] as? String == review.ref,
+              (paperState["position"] as? Double ?? 0) == review.position else { return }
+        var intent: [String: Any] = ["expected_ref": review.ref, "expected_position": review.position, "chart_confirmed": true]
+        if review.kind != .close {
+            let snapshot = paperState["edit_snapshot"] as? [[String: Any]] ?? []
+            guard (snapshot as NSArray).isEqual(to: review.snapshot) else { paperMessage = "Order changed. Review it again."; return }
+            intent["expected_snapshot"] = review.snapshot
+            if review.kind == .cancelEntry {
+                guard entryEditable, review.position == 0 else { return }
+                intent["action"] = "edit_entry"; intent["cancel"] = true
+            } else {
+                intent["action"] = "be"; intent["reviewed_be_price"] = review.price
+            }
+            paperAction(intent); return
+        }
+        intent["action"] = "close"
+        do {
+            let fresh = try TradeRules.liveChartManagementRequest(intent, state: paperState, packet: packet, conID: review.cid,
+                epoch: review.epoch, received: received, terminalChart: true)
+            guard fresh["exit_price"] as? Double == review.price else { paperMessage = "Close quote changed. Review the new price."; return }
+            paperAction(fresh)
+        } catch { paperMessage = connectionMessage(error) }
     }
     private func paperAction(_ incoming: [String: Any]) {
         var body = incoming
@@ -590,7 +620,10 @@ struct StockChartView: View {
         if body["action"] as? String == "close", body["exit_price"] == nil {
             if let source = body["con_id"] as? Int, source != chartID { return }
             if let ref = body["expected_ref"] as? String, ref != paperState["order_ref"] as? String { return }
+            if let wanted = body["expected_position"] as? Double, wanted != paperState["position"] as? Double { return }
+            let original = body
             body = TradeRules.chartCloseRequest(paperState); body["con_id"] = chartID
+            for key in ["source", "chart_confirmed"] { body[key] = original[key] }
         }
         if body["action"] as? String == "indicatorSettings" { showIndicatorSettings = true; return }
         if body["action"] as? String == "indicatorToggle" { indicatorVisible.toggle(); return }
@@ -644,15 +677,54 @@ struct StockChartView: View {
                     guard let price = joinMidPrice, body["side"] as? Int == previewSide,
                           body["entry"] as? Double == price, body["quantity"] as? Double == validQuantity,
                           body["entry_type"] as? String == "LMT" else { paperMessage = "Quote or direction changed. Review and click Join Mid again."; return }
+                } else {
+                    guard joinSide == 1 || joinSide == -1, body["side"] as? Int == joinSide,
+                          let reviewed = body["entry"] as? Double, reviewed == joinPrice(joinSide == 1 ? "bid" : "ask"),
+                          body["quantity"] as? Double == validQuantity, body["entry_type"] as? String == "LMT" else {
+                        paperMessage = "Quote or order changed. Review Join again."; return
+                    }
                 }
             }
             if let type = body["entry_type"] as? String, ["LMT", "STP"].contains(type) { entryType = type }
             if let price = body["entry"] as? Double { entry = String(price) }
         }
-        do { body = try TradeRules.liveChartManagementRequest(body, state: paperState, packet: packet, conID: cid, epoch: store.trading.accountEpoch, received: received) }
+        do { body = try TradeRules.liveChartManagementRequest(body, state: paperState, packet: packet, conID: cid, epoch: store.trading.accountEpoch, received: received, terminalChart: true) }
         catch { paperMessage = connectionMessage(error); return }
+        if incoming["exit_price"] == nil, body["action"] as? String == "close", !oneClickTrading, body["chart_confirmed"] as? Bool != true,
+           let price = body["exit_price"] as? Double, let position = body["expected_position"] as? Double,
+           let ref = body["expected_ref"] as? String, let epoch = store.trading.accountEpoch {
+            positionReview = PositionReview(kind: .close, base: store.address, epoch: epoch, group: selectedOrderGroup, ref: ref,
+                                      symbol: chartSymbol, cid: cid, position: position, price: price)
+            return
+        }
+        if !oneClickTrading, body["chart_confirmed"] as? Bool != true,
+           let ref = body["expected_ref"] as? String, let epoch = store.trading.accountEpoch {
+            let be = body["action"] as? String == "be"
+            let cancelFromClose = incoming["action"] as? String == "close" && body["cancel"] as? Bool == true
+            if be || cancelFromClose {
+                let snapshot = paperState["edit_snapshot"] as? [[String: Any]] ?? []
+                let position = paperState["position"] as? Double ?? 0
+                let price = be ? ChartProtectionMath.breakEven(entry: paperState["entry"] as? Double ?? 0, position: position,
+                                                            rules: packet["price_rules"] as? [[String: Any]] ?? []) : paperState["entry"] as? Double
+                guard let price else { paperMessage = "Waiting for the order price and contract increment."; return }
+                positionReview = PositionReview(kind: be ? .breakEven : .cancelEntry, snapshot: snapshot,
+                    base: store.address, epoch: epoch, group: selectedOrderGroup, ref: ref, symbol: chartSymbol,
+                    cid: cid, position: position, price: price)
+                return
+            }
+        }
+        if body["action"] as? String == "edit_entry", body["cancel"] as? Bool != true,
+           body["tif"] as? String != "OVERNIGHT",
+           let original = (body.removeValue(forKey: "original_entry") ?? paperState["original_entry"]) as? [String: Any],
+           let expected = original["expected"] as? [String: Any] {
+            body["action"] = "amend_original_entry"
+            for key in ["order_id", "client_id", "perm_id", "expected"] { body[key] = original[key] }
+            for key in ["quantity", "price", "tif"] where body[key] == nil { body[key] = expected[key] }
+        }
         body["group_id"] = selectedOrderGroup
         let requestGroup = selectedOrderGroup
+        let requestEpoch = store.trading.accountEpoch
+        let requestBase = store.address
         pendingActionLabel = body["cancel"] as? Bool == true ? "Canceling order…" : body["action"] as? String == "submit" ? "Submitting order…" : body["action"] as? String == "close" ? "Closing position…" : "Updating order…"
         paperMessage = nil
         paperBusy = true
@@ -667,13 +739,17 @@ struct StockChartView: View {
                         request["mode"] = "overnight_entry"; request.removeValue(forKey: "tp"); request.removeValue(forKey: "sl")
                     }
                 }
-                guard !tradingLocked else { return }
-                let result = try await store.trading.paperChartWrite(base: store.address, conID: cid, body: request)
-                guard chartID == cid, selectedOrderGroup == requestGroup else { return }
+                guard !tradingLocked, chartID == cid, selectedOrderGroup == requestGroup,
+                      store.address == requestBase, store.trading.accountEpoch == requestEpoch else { return }
+                let result = try await store.trading.paperChartWrite(base: requestBase, conID: cid, body: request, expectedEpoch: requestEpoch)
+                guard chartID == cid, selectedOrderGroup == requestGroup,
+                      store.address == requestBase, store.trading.accountEpoch == requestEpoch else { return }
                 paperMessage = result["message"] as? String
                 if let state = result["state"] as? [String: Any] { applyPaperState(state) }
                 Task { await store.refreshOrders() }
             } catch {
+                guard chartID == cid, selectedOrderGroup == requestGroup,
+                      store.address == requestBase, store.trading.accountEpoch == requestEpoch else { return }
                 paperMessage = connectionMessage(error) + ((error as? BackendHTTPError)?.confirmedRejection == true ? "" : " · Confirming order outcome; do not resubmit")
             }
         }
@@ -732,6 +808,15 @@ struct StockChartView: View {
     @State private var joinSide = 0
     @State private var joinRevision = 0
     @State private var showInfo = false
+    private struct PositionReview: Identifiable {
+        enum Kind { case close, breakEven, cancelEntry }
+        let kind: Kind
+        var snapshot: [[String: Any]] = []
+        let id = UUID()
+        let base: String, epoch: String, group: String, ref: String, symbol: String
+        let cid: Int, position: Double, price: Double
+    }
+    @State private var positionReview: PositionReview?
     @State private var showClosePreview = false
     @State private var previewSide = 0
     @State private var midDirectionContext = ""
@@ -1247,7 +1332,7 @@ struct StockChartView: View {
     }
     @State private var showDisplaySettings = false
     private var chartDisplay: [String: Any] {
-        ["tradingLocked": tradingLocked, "noOverlappingLabels": noOverlappingLabels, "plusButton": showPlusButton, "showPriceLine": showPriceLine, "rightClickTrading": oneClickTrading, "volatility": volatilityDisplay, "volatilityData": volatilityContext == volatilityRequestKey ? volatilityData : [:], "nativeCompact": true, "previousValues": pvDisplay, "fvg": fvgDisplay, "holdingsVisible": showHoldings, "orderExtensionLines": showOrderExtensionLines, "barCount": showBarCount && expandedIndicatorsActive, "barCountFrame": barCountFrame, "barCountSize": barCountSize, "barCountColor": barCountColor, "barCountOpacity": barCountOpacity, "barCountLimit": barCountLimit, "barCountBars": barCountBars, "emaFrame": interval >= 60 ? 0 : emaFrame, "extraEMAs": extraEMAs.map { ["enabled": $0.enabled && expandedIndicatorsActive, "timeframe": $0.timeframe, "length": $0.length, "source": $0.source, "offset": $0.offset, "color": $0.color + "ab", "width": $0.width, "style": $0.style, "stepped": $0.stepped] as [String: Any] }, "emaFrames": emaFrameContext == emaRequestKey ? emaFrames : [:], "indicatorCollapsed": indicatorCollapsed, "indicatorVisible": indicatorVisible, "ema": showEMA && indicatorsActive, "emaLength": interval >= 60 ? 20 : emaLength, "emaSource": interval >= 60 ? "close" : emaSource, "emaOffset": interval >= 60 ? 0 : emaOffset,
+        ["terminalSingleChart": true, "tradingLocked": tradingLocked, "noOverlappingLabels": noOverlappingLabels, "plusButton": showPlusButton, "showPriceLine": showPriceLine, "rightClickTrading": oneClickTrading, "volatility": volatilityDisplay, "volatilityData": volatilityContext == volatilityRequestKey ? volatilityData : [:], "nativeCompact": true, "previousValues": pvDisplay, "fvg": fvgDisplay, "holdingsVisible": showHoldings, "orderExtensionLines": showOrderExtensionLines, "barCount": showBarCount && expandedIndicatorsActive, "barCountFrame": barCountFrame, "barCountSize": barCountSize, "barCountColor": barCountColor, "barCountOpacity": barCountOpacity, "barCountLimit": barCountLimit, "barCountBars": barCountBars, "emaFrame": interval >= 60 ? 0 : emaFrame, "extraEMAs": extraEMAs.map { ["enabled": $0.enabled && expandedIndicatorsActive, "timeframe": $0.timeframe, "length": $0.length, "source": $0.source, "offset": $0.offset, "color": $0.color + "ab", "width": $0.width, "style": $0.style, "stepped": $0.stepped] as [String: Any] }, "emaFrames": emaFrameContext == emaRequestKey ? emaFrames : [:], "indicatorCollapsed": indicatorCollapsed, "indicatorVisible": indicatorVisible, "ema": showEMA && indicatorsActive, "emaLength": interval >= 60 ? 20 : emaLength, "emaSource": interval >= 60 ? "close" : emaSource, "emaOffset": interval >= 60 ? 0 : emaOffset,
          "emaDynamic": emaDynamic, "emaColor": emaColor + "ab", "emaWidth": emaWidth, "emaStyle": emaStyle,
          "atr": showATR && indicatorsActive, "atrLength": atrLength, "profit": showHoldings && showProfit, "positions": showHoldings && showPositionProfit, "brackets": showHoldings && showBracketProfit,
          "executions": showExecutions, "executionLabels": showExecutionLabels,
@@ -1426,12 +1511,8 @@ struct StockChartView: View {
         entryType = "LMT"; entry = String(price); joinSide = previewSide; joinRevision += 1
     }
     private func joinPrice(_ side: String) -> Double? {
-        guard visible, phase == .active, let received, Date().timeIntervalSince(received) < 3,
-              let expires = packet["quote_expires_at"] as? Double,
-              let serverTime = packet["server_time"] as? Double,
-              serverTime + Date().timeIntervalSince(received) < expires,
-              let price = packet[side] as? Double, price.isFinite, price > 0 else { return nil }
-        return price
+        guard visible, phase == .active else { return nil }
+        return TradeRules.joinQuote(side, packet: packet, conID: chartID ?? 0, epoch: store.trading.accountEpoch, received: received)
     }
     private func join(_ side: String) {
         guard let price = joinPrice(side) else { return }
@@ -1685,6 +1766,22 @@ struct StockChartView: View {
                 showSymbols = false
             }
         }
+        .alert(item: $positionReview) { review in
+            let price = review.price.formatted(.number.precision(.fractionLength(0...8)))
+            let size = abs(review.position).formatted()
+            let title: String, message: String
+            switch review.kind {
+            case .close:
+                title = "Review close limit"; message = "\(review.position > 0 ? "Sell" : "Buy") \(size) \(review.symbol) @ \(price)"
+            case .breakEven:
+                title = "Review break-even stop"; message = "\(review.symbol) · \(size) · Stop @ \(price)"
+            case .cancelEntry:
+                title = "Cancel working entry?"; message = "\(review.symbol) · Entry @ \(price)"
+            }
+            return Alert(title: Text(verbatim: title), message: Text(verbatim: message),
+                         primaryButton: .default(Text("Confirm")) { confirmPositionReview(review) },
+                         secondaryButton: .cancel(Text("Discard")))
+        }
         .alert("Close Position · Preview", isPresented: $showClosePreview) {
             Button("Done", role: .cancel) { }
         } message: {
@@ -1704,6 +1801,8 @@ struct StockChartView: View {
                             if removingProtection {
                                 Text("OVT uses an overnight limit order without TP/SL. No TP/SL protection is attached to an OVT entry.").font(.caption).foregroundStyle(.orange)
                                 Toggle("Confirm OVT without TP/SL", isOn: $confirmRemoveProtection)
+                            } else if editingExistingOrder, editOriginal != nil, editTIF != "OVERNIGHT" {
+                                Text("Changes apply to the original order.").font(.caption).foregroundStyle(.secondary)
                             } else if editingExistingOrder {
                                 Text("Quantity or time-in-force changes cancel and replace the unfilled order. Queue priority resets.").font(.caption).foregroundStyle(.secondary)
                             }
@@ -1737,7 +1836,9 @@ struct StockChartView: View {
                             if let value = validQuantityDraft, !paperBusy {
                                 if editingExistingOrder {
                                     guard entryEditable, !removingProtection || confirmRemoveProtection, let price = Double(editPrice), price.isFinite, price > 0 else { return }
-                                    paperAction(["action": "edit_entry", "quantity": value, "price": price, "tif": editTIF, "expected_ref": editOrderRef, "expected_snapshot": editSnapshot, "confirm_remove_protection": confirmRemoveProtection])
+                                    var request: [String: Any] = ["action": "edit_entry", "quantity": value, "price": price, "tif": editTIF, "expected_ref": editOrderRef, "expected_snapshot": editSnapshot, "confirm_remove_protection": confirmRemoveProtection]
+                                    request["original_entry"] = editOriginal
+                                    paperAction(request)
                                 } else {
                                     guard !paperActive, !removingProtection || confirmRemoveProtection else { return }
                                     quantity = String(value); previewTIF = editTIF
@@ -1811,7 +1912,7 @@ struct StockChartView: View {
                         Toggle("Plus button", isOn: $showPlusButton)
                         Toggle("Price line", isOn: $showPriceLine)
                         Toggle("One-click trading", isOn: $oneClickTrading)
-                        Text("Submit chart right-click Buy/Sell and drag or remove TP/SL without confirmation. Other order edits still require confirmation.").font(.caption).foregroundStyle(.secondary)
+                        Text("Submit supported chart actions immediately, including price drags and standalone entry quantity changes. Attached-order changes keep their existing review.").font(.caption).foregroundStyle(.secondary)
                     }
                     Section("Positions") {
                         Toggle("Positions", isOn: $showHoldings)
@@ -2458,6 +2559,16 @@ private struct PositionProtectionEditor: View {
 
 
 enum ChartProtectionMath {
+    static func breakEven(entry: Double, position: Double, rules: [[String: Any]]) -> Double? {
+        guard entry.isFinite, entry > 0, position.isFinite, position != 0,
+              let tick = rules.last(where: { ($0["low"] as? Double ?? 0) <= entry })?["increment"] as? Double,
+              tick.isFinite, tick > 0 else { return nil }
+        let sign = position > 0 ? 1.0 : -1.0
+        let units = position > 0 ? ceil(entry / tick - 1e-9) : floor(entry / tick + 1e-9)
+        let target = ((units + sign) * tick * 1e9).rounded() / 1e9
+        return target.isFinite && target > 0 ? target : nil
+    }
+
     static func multiplier(packet: [String: Any]) -> Double? {
         if packet["multiplier"] == nil, packet["security_type"] as? String == "STK" { return 1 }
         guard let value = packet["multiplier"] as? Double, value.isFinite, value > 0 else { return nil }

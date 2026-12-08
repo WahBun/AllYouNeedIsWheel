@@ -13,6 +13,16 @@ final class ChartHistoryTests: XCTestCase {
             else if let body = message.body as? [String: Any] { requests.append(body) }
         }
     }
+    func testSameSequenceInDifferentAccountDeliversItsOwnSnapshot() {
+        var bridge = ChartPacketDelivery()
+        var p: [String: Any] = ["account_epoch": "first", "con_id": 7, "generation": 2,
+                                "stream_id": "s", "sequence": 10, "mode": "delta",
+                                "interval": 5, "session": "rth", "bars": [["time": 100]]]
+        XCTAssertEqual(bridge.outgoing(p)["mode"] as? String, "snapshot")
+        XCTAssertTrue(bridge.outgoing(p).isEmpty)
+        p["account_epoch"] = "second"
+        XCTAssertEqual(bridge.outgoing(p)["mode"] as? String, "snapshot")
+    }
     func testHistoryPrefixPreservesCurrentCorrectionAndBounds() {
         let saved = (1...20000).map { ["time": Double($0), "close": 100.0] }
         let current: [[String: Any]] = [["time": 19999.0, "close": 101.0], ["time": 20000.0, "close": 102.0], ["time": 20001.0, "close": 103.0]]

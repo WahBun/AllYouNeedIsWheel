@@ -100,6 +100,24 @@ final class ChartLiveManagementTests: XCTestCase {
         }
         XCTAssertThrowsError(try request("add", received: now.addingTimeInterval(-4)))
     }
+    func testTerminalOptionClosePricesAndJoinMatchReviewedBook() throws {
+        for (position, expected) in [(2.0, 2.1), (-2.0, 2.2)] {
+            let q = packet.merging(["security_type": "OPT"]) { _, n in n }
+            let request = try TradeRules.liveChartManagementRequest(["action": "close", "expected_ref": "owned"],
+                state: state(position), packet: q, conID: 7, epoch: "test", received: now, now: now, terminalChart: true)
+            XCTAssertEqual(request["exit_price"] as? Double, expected)
+        }
+        XCTAssertEqual(TradeRules.joinQuote("bid", packet: packet, conID: 7, epoch: "test", received: now, now: now), 2.1)
+        for change in [["bid": 3.0], ["ask": NSNull()], ["account_epoch": "other"], ["con_id": 8], ["quote_expires_at": 999.0]] as [[String: Any]] {
+            XCTAssertNil(TradeRules.joinQuote("ask", packet: packet.merging(change) { _, n in n }, conID: 7, epoch: "test", received: now, now: now))
+        }
+    }
+    func testReviewedBreakEvenMatchesContractTickInEitherDirection() {
+        let rules: [[String: Any]] = [["low": 0.0, "increment": 0.25]]
+        XCTAssertEqual(ChartProtectionMath.breakEven(entry: 10.10, position: 2, rules: rules), 10.50)
+        XCTAssertEqual(ChartProtectionMath.breakEven(entry: 10.10, position: -2, rules: rules), 9.75)
+        XCTAssertNil(ChartProtectionMath.breakEven(entry: 10, position: 0, rules: rules))
+    }
     func testChangedPositionIdentityCannotBeOverwritten() {
         for fields in [["expected_ref": "foreign"], ["expected_position": -3.0], ["con_id": 8]] as [[String: Any]] {
             XCTAssertThrowsError(try request("close", fields: fields))
