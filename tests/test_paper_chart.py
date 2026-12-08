@@ -11,6 +11,7 @@ class PaperChartTests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.service=PaperChart(str(Path(self.tmp.name)/'paper.db'))
         self.contract=Stock('TEST','SMART','USD',conId=7)
         self.conn=Mock(account_id='DU_TEST',port=4002,readonly=False)
+        self.conn.ib.wrapper = None  # This fixture supplies broker snapshots directly.
         self.conn.is_connected.return_value=True;self.conn.ib.managedAccounts.return_value=['DU_TEST']
         self.trades=[];self.conn.ib.trades.side_effect=lambda:self.trades
         self.conn.ib.openTrades.side_effect=lambda:[t for t in self.trades if not t.isDone()]

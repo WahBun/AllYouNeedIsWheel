@@ -1114,10 +1114,14 @@ class PaperChart:
             if result.get('recovery_message'): reply['message'] = result['recovery_message']
             return reply
         original_edit = body.get('action') == 'amend_original_entry'
+        price_records = None
         if original_edit:
             # Capture IB's raw terms before inspecting SDK state, even after a disconnect.
             from api.services.chart_order_tif import read
             authoritative = read(conn, account, cid, body)
+        elif body.get('action') == 'edit_entry' and 'price' in body and not body.get('cancel'):
+            from api.services.chart_original_entry import read_pending_price
+            authoritative, price_records = read_pending_price(conn, self.group(account, cid) or {}, request_id)
         else:
             authoritative = conn._bounded_order_read(conn.ib.reqOpenOrders, timeout_seconds=3)
         state = self.state(conn, cid)
@@ -1432,11 +1436,12 @@ class PaperChart:
                     and all(r.get('filled') == 0 for r in originals)
                     and ('quantity' not in body or body['quantity'] == sum(r['quantity'] for r in originals))
                     and ('tif' not in body or all(r.get('tif') == body['tif'] for r in originals)))
-            confirmed_parent = [t for t in authoritative if t.order.orderId in parent_ids
-                and t.order.account == account and t.contract.conId == cid and t.order.orderRef == body.get('expected_ref')
-                and t.orderStatus.status in ('Submitted','PreSubmitted')]
-            if group.get('pending_edit') == request_id and price_only and len(parent_ids) == len(confirmed_parent) == 1:
-                return resolved('reconciled')
+            if original and price_only and len(parent_ids) == 1:
+                from api.services.chart_original_entry import confirms_working_parent
+                if confirms_working_parent(conn, account, cid, group, parent_ids[0], body, authoritative, price_records):
+                    return resolved('reconciled')
+                # A locally updated price is not evidence after a timeout.
+                return dict(confirmed=False, status='unknown')
             parents = [r for r in state['orders'] if r['role'].split('_')[0] == 'entry']
             identity = group.get('ref') in (body.get('expected_ref'), 'WheelPaper:' + request_id)
             matches = identity and bool(parents) and all(r['status'] in ('Submitted','PreSubmitted') and not r['filled'] for r in parents)
@@ -1641,20 +1646,32 @@ class PaperChart:
         fresh_tif = broker_tif(conn, trade)
         if fresh_tif is not None:
             order.tif = fresh_tif
-        conn.ib.placeOrder(trade.contract,order)
+        from core.order_amendments import chart_price_receipt
         import time
-        deadline=time.monotonic()+3
-        while True:
-            # A first snapshot can precede the amendment acknowledgement. Wait
-            # for subsequent broker events and re-read; never repeat placeOrder.
-            confirmed=conn._bounded_order_read(conn.ib.reqOpenOrders,timeout_seconds=max(.05,deadline-time.monotonic()))
+
+        def confirmed():
             errors=[e.errorCode for e in trade.log[start:] if e.errorCode and e.errorCode not in (399,2109)]
             if errors: raise ValueError(f'IB rejected the order amendment ({errors[-1]}); broker state will be refreshed')
-            if trade.orderStatus.status=='Filled' and identity_of(trade)==identity: return
-            matches=[t for t in confirmed if identity_of(t)==identity]
-            if any(t.orderStatus.status in ('Submitted','PreSubmitted') and getattr(t.order,field)==requested for t in matches): return
-            if time.monotonic()>=deadline: raise RuntimeError('Broker amendment not confirmed')
-            conn.ib.sleep(.05)
+            if trade.orderStatus.status=='Filled' and identity_of(trade)==identity: return True
+            return receipt is not None and receipt()
+
+        with chart_price_receipt(conn, trade, order, field) as receipt:
+            conn.ib.placeOrder(trade.contract,order)
+            deadline=time.monotonic()+3
+            if receipt is not None:
+                if confirmed(): return
+                # Yield for at most one existing poll interval. IB's network event
+                # wakes early; snapshot-only adapters need no extra wait.
+                (getattr(conn.ib, 'waitOnUpdate', None) or conn.ib.sleep)(.05)
+            while True:
+                if confirmed(): return
+                # A missing callback still uses the existing bounded broker snapshot.
+                snapshot=conn._bounded_order_read(conn.ib.reqOpenOrders,timeout_seconds=max(.05,deadline-time.monotonic()))
+                if confirmed(): return
+                if receipt is None and any(identity_of(t)==identity and t.orderStatus.status in ('Submitted','PreSubmitted')
+                                           and getattr(t.order,field)==requested for t in snapshot): return
+                if time.monotonic()>=deadline: raise RuntimeError('Broker amendment not confirmed')
+                conn.ib.sleep(.05)
 
     def submit_overnight_entry(self, conn, account, cid, contract, current, body, request_id):
         """Standalone Paper stock entry; venue controls the overnight session, never SMART fallback."""
@@ -1862,8 +1879,10 @@ class PaperChart:
         except Exception as error:
             latest = self.group(account, cid)
             if isinstance(error, ValueError) and not structural and len(parents) == 1:
-                confirmed = conn._bounded_order_read(conn.ib.reqOpenOrders, timeout_seconds=3)
-                if any(t.order.account == account and t.contract.conId == cid and t.order.orderId == parents[0].order.orderId for t in confirmed):
+                from api.services.chart_original_entry import read_pending_price, confirms_working_parent
+                confirmed, records = read_pending_price(conn, latest, request_id)
+                if (latest.get('pending_edit') == request_id
+                        and confirms_working_parent(conn, account, cid, latest, parents[0].order.orderId, body, confirmed, records)):
                     latest.pop('pending_edit', None); self.save_group(account,cid,latest)
                     raise ValueError(str(error)) from error
             latest['pending_edit'] = request_id
