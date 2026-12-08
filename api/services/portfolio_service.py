@@ -225,7 +225,9 @@ class PortfolioService:
         enabled = verified and mode != 'unknown' and conn.readonly is False
         from api.routes.account import epoch
         from api.services.live_options import allowed
+        from core.order_timing import paper_option_sessions
         return dict(mode=mode, account_epoch=epoch(), execution_enabled=enabled,
+                    extended_option_symbols=list(paper_option_sessions(conn)),
                     chart_execution_enabled=(enabled and mode == 'paper' and conn.port == 4002
                     and conn.ib.managedAccounts() == [account]) or allowed(conn))
 

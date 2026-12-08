@@ -140,6 +140,7 @@ struct AccountConnection: Decodable {
     var mode: String
     var execution_enabled: Bool
     var chart_execution_enabled: Bool
+    var extended_option_symbols: [String]? = nil
     var label: String { mode == "paper" ? "Paper" : mode == "live" ? "Live" : "Unknown" }
 }
 struct Bootstrap: Decodable { var summary: Summary; var positions: [Position]; var connection: AccountConnection? = nil; var performance_history: PerformanceHistory? = nil }
@@ -157,6 +158,7 @@ struct Order: Decodable, Identifiable {
     var quantity: Double?
     var status: String
     var tif: String?
+    var option_session: String? = nil
     var timingLabel: String {
         let value = tif ?? (intent == "CLOSE" ? "GTC" : "DAY")
         return value == "OVERNIGHT" ? "OVT" : value
@@ -1816,7 +1818,7 @@ struct OrdersView: View {
                   cancel ? TradeRules.cancelable(current) : TradeRules.editable(current),
                   TradeRules.unchanged(current, since: snapshot) else { return }
             if cancel { _ = await store.trading.cancelFromOrders(current, store: store) }
-            else if let id = current.id.local { _ = await store.trading.write("api/options/execute/\(id)", store: store) }
+            else { _ = await store.trading.executeStaged(current, store: store) }
             await store.refreshOrders()
         }
     }
