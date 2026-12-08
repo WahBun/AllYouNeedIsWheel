@@ -496,12 +496,12 @@ async function refreshMarket({full=false}={}){
  const request=marketBusy=new AbortController();lastFallback=Date.now();const context=marketContext(),revision=marketRevision;
  const timeout=setTimeout(()=>request.abort(),12000);
  try{
-  if(!packet.bars?.length&&!WheelChartStream.optionSession(packet)){await refreshLegacyMarket(context);return;}
+  if(!WheelChartStream.canOpen(packet)){await refreshLegacyMarket(context);return;}
   if(streamSupported()){
    try{
     const generation=!full&&packet.generation&&packetReceived>Date.now()-5000?`&generation=${encodeURIComponent(packet.latest_cursor||packet.generation)}`:'';
     const bars=await api(`portfolio/stock-chart-latest/${context.cid}?interval=${context.interval}&session=${context.session}${context.epoch?'&epoch='+encodeURIComponent(context.epoch):''}${generation}`,undefined,AbortSignal.any([request.signal,AbortSignal.timeout(800)]));
-    if(!Array.isArray(bars.bars)||(!bars.bars.length&&!WheelChartStream.optionSession(bars))||!Number.isFinite(bars.server_time))throw Error('Latest quote packet unavailable');
+    if(!Array.isArray(bars.bars)||!WheelChartStream.canOpen(bars)||!Number.isFinite(bars.server_time))throw Error('Latest quote packet unavailable');
     if(marketBusy===request&&currentMarket(context)&&(full||!marketStream.healthy()))applyMarket(bars);
     return;
    }catch(error){if(request.signal.aborted)throw error;if(!marketStream.healthy())refreshLegacyMarket(context);return;}
