@@ -24,6 +24,8 @@ SwiftUI 构建，支持 iOS 18 及以上、浅色／深色模式。原生页面�
 
 [Wheel v1.9.3 源码与最新发布说明](https://github.com/WahBun/AllYouNeedIsWheel/releases/tag/v1.9.3) · [更新步骤](#更新流程)
 
+[Mac 桌面终端（私有）](https://github.com/WahBun/Pro-Paper-Terminal/tree/5544d5f92107ea2ddaf76fbecc335117f9a5c895) · `WahBun/Pro-Paper-Terminal` · 固定版本 `5544d5f92107ea2ddaf76fbecc335117f9a5c895`
+
 推荐分工：**开发 Mac** 负责开发、Xcode 与手机构建；**后端主机** 长期运行 Gateway、Backend 和 API；开发 Mac 与 iPhone 通过 Tailscale 访问后端主机。部署与重启由用户在电脑或手机上选择执行，手机 App 的 Xcode Run 也由用户操作。
 
 ## 阅读导航

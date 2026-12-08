@@ -24,6 +24,8 @@ Wheel is in everyday use and stability maintenance. Ordinary issues are collecte
 
 [Wheel v1.9.3 source and latest release notes](https://github.com/WahBun/AllYouNeedIsWheel/releases/tag/v1.9.3) · [Upgrade steps](#updating)
 
+[Mac desktop terminal (private)](https://github.com/WahBun/Pro-Paper-Terminal/tree/5544d5f92107ea2ddaf76fbecc335117f9a5c895) · `WahBun/Pro-Paper-Terminal` · Pinned revision `5544d5f92107ea2ddaf76fbecc335117f9a5c895`
+
 Recommended roles: the **development Mac** handles development, Xcode and iPhone builds; the **backend host** runs Gateway, Backend and the API continuously. The development Mac and iPhone reach the backend host through Tailscale. The user chooses deployments and restarts from a computer or phone, and performs the iPhone Xcode Run.
 
 ## Reading guide
