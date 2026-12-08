@@ -40,8 +40,9 @@ globalThis.WheelChartSource=WheelChartSource;
 class WheelChartStream {
  static optionSession(packet){return packet.security_type==='OPT' && !!packet.generation && Array.isArray(packet.bars);}
  static canOpen(packet){
-  // An attached CME ticker can deliver its first candle while history is pending.
-  return packet.bars?.length>0 || WheelChartStream.optionSession(packet) || (packet.security_type==='FUT' && packet.historical===false && !!packet.generation);
+  // An attached ticker can deliver its first trade before the minute history returns.
+  const timed=packet.security_type==='FUT'||(packet.security_type==='STK'&&packet.currency==='USD');
+  return packet.bars?.length>0 || WheelChartStream.optionSession(packet) || (timed&&packet.historical===false&&!!packet.generation&&Array.isArray(packet.bars));
  }
  static supports({interval,session}){return [1,3,5,10,15,60,480].includes(interval)&&!(interval===480&&session==='rth');}
  constructor({receive,status,EventSource:Source=globalThis.EventSource?WheelChartSource:null,now=Date.now,random=Math.random}) {

@@ -58,11 +58,31 @@ class InitialChartHistory:
             raise ValueError('Chart history unavailable; retry shortly')
         return (record.pop('history'), record['permissions'], record['errors'], record['elapsed'], record['requested_at'])
 
-    def read(self, conn, contract):
+    async def wait_for_admission(self, conn, contract):
+        # Only a still-attached chart waits here. Its normal teardown cancels
+        # this waiter without cancelling any other chart's in-flight IB read.
         key = self.key(conn, contract)
+        while conn.is_connected() and self.key(conn, contract) == key:
+            try:
+                return self._read(conn, contract)
+            except ChartHistoryPending as pending:
+                if pending.wait is not None:
+                    return await pending.wait()
+            if self.tasks:
+                await asyncio.wait(tuple(self.tasks), return_when=asyncio.FIRST_COMPLETED)
+            else:
+                # Completed but unclaimed records still obey the existing bound.
+                await asyncio.sleep(.5)
+        return None
+
+    def read(self, conn, contract):
         # Calendar-only / first charts may have no SSE pump yet. This bounded
         # owner-loop turn advances pending reads without occupying the API lane.
         conn.ib.sleep(.001)
+        return self._read(conn, contract)
+
+    def _read(self, conn, contract):
+        key = self.key(conn, contract)
         for old_key, old in list(self.records.items()):
             if old_key[:3] != key[:3]:
                 self.discard(old_key, old)

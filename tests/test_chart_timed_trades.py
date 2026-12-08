@@ -260,8 +260,15 @@ class StockTradeTests(TestCase):
         self.conn.ib.placeOrder.assert_not_called()
 
     def test_pending_mes_seed_streams_each_trade_and_merges_history_without_price_rollback(self):
-        from api.services.chart_stream import ChartStreams
         self.prepare_mes()
+        self.check_pending_seed_stream()
+
+    def test_pending_us_stock_seed_streams_each_trade_without_duplicate_subscriptions(self):
+        self.feed.stop(reset_cooldown=True)
+        self.check_pending_seed_stream()
+
+    def check_pending_seed_stream(self):
+        from api.services.chart_stream import ChartStreams
         self.conn.ib.reqTickByTickData.reset_mock()
         loop = asyncio.get_event_loop()
         broker_reply = loop.create_future()
@@ -334,6 +341,59 @@ class StockTradeTests(TestCase):
             self.assertEqual([(b['time'], b['close']) for b in bars],
                              [(t-180,100), (t-120,90), (t-60,100), (t,104)])
             self.assertIn(t-120, self.state['timed_trades'].settled)
+
+    def test_stock_switch_during_full_history_budget_attaches_then_admits_one_seed(self):
+        self.feed.stop(reset_cooldown=True)
+        loop = asyncio.get_event_loop()
+        history = self.feed.initial_history
+        blockers = [loop.create_task(asyncio.sleep(60)) for _ in range(history.MAX_PENDING)]
+        history.tasks.update(blockers)
+        for task in blockers:
+            task.add_done_callback(history.tasks.discard)
+        self.conn.ib.reqTickByTickData.reset_mock()
+        self.conn.ib.reqHistoricalDataAsync = AsyncMock(return_value=[
+            BarData(date=datetime.fromtimestamp(self.open-60, timezone.utc), open=99, high=101, low=98, close=100)])
+        try:
+            first = self.feed.snapshot(self.conn, 7, 5, 'all', fast=True, background=True)
+            self.state = self.feed.states[7]
+            recovery = self.state['recovery_task']
+            self.assertFalse(first['historical'])
+            self.batch([('Last', self.open+3, 103)], self.open+3.2)
+            self.assertEqual(self.state['bars'][-1]['close'], 103)
+            self.conn.ib.reqHistoricalDataAsync.assert_not_awaited()
+            blockers[0].cancel()
+            loop.run_until_complete(asyncio.wait_for(recovery, 1))
+            self.conn.ib.reqHistoricalDataAsync.assert_awaited_once()
+            self.assertEqual([c.args[1] for c in self.conn.ib.reqTickByTickData.call_args_list], ['Last', 'BidAsk'])
+            self.assertEqual([b['close'] for b in self.state['bars']], [100, 103])
+        finally:
+            for task in blockers:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*blockers, return_exceptions=True))
+
+    def test_retiring_stock_while_it_waits_for_history_leaves_other_reads_running(self):
+        self.feed.stop(reset_cooldown=True)
+        loop = asyncio.get_event_loop()
+        history = self.feed.initial_history
+        blockers = [loop.create_task(asyncio.sleep(60)) for _ in range(history.MAX_PENDING)]
+        history.tasks.update(blockers)
+        for task in blockers:
+            task.add_done_callback(history.tasks.discard)
+        self.conn.ib.reqHistoricalDataAsync = AsyncMock()
+        try:
+            self.feed.snapshot(self.conn, 7, 5, 'all', fast=True, background=True)
+            state = self.feed.states[7]
+            recovery = state['recovery_task']
+            loop.run_until_complete(asyncio.sleep(0))
+            self.feed.stop_state(state)
+            loop.run_until_complete(asyncio.sleep(0))
+            self.assertTrue(recovery.cancelled())
+            self.assertTrue(all(not task.done() for task in blockers))
+            self.conn.ib.reqHistoricalDataAsync.assert_not_awaited()
+        finally:
+            for task in blockers:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*blockers, return_exceptions=True))
 
     def test_mes_can_attach_while_both_initial_history_slots_are_in_use(self):
         self.prepare_mes()

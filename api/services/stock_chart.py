@@ -461,10 +461,18 @@ class StockChart:
                 try:
                     historical, permission_errors, other_history_errors, history_elapsed, history_requested = self.initial_history.read(conn, contract)
                 except ChartHistoryPending as pending:
-                    if not (option_intraday or (minutes <= 60 and cme_regular(contract) and isinstance(conn.ib.wrapper, Wrapper))):
+                    # A US stock with pending minute history can start
+                    # its existing trade/quote subscriptions while history arrives.
+                    # Keep the same history admission limit even on rapid symbol switches.
+                    stock_pending = (contract.secType == 'STK' and contract.currency == 'USD'
+                                     and (minutes <= 60 or (minutes == 480 and session == 'all')))
+                    if not (option_intraday or (isinstance(conn.ib.wrapper, Wrapper)
+                            and (stock_pending or (minutes <= 60 and cme_regular(contract))))):
                         raise
                     # Even when both initial history slots are occupied, this
                     # contract can receive trades and restore its closed minutes.
+                    if stock_pending and pending.wait is None:
+                        pending.wait = lambda: self.initial_history.wait_for_admission(conn, contract)
                     pending_seed = pending
                     historical, history_elapsed, history_requested = [], 0, time.time()
                 except HistoryDeferred:

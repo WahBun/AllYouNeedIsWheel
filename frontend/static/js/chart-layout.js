@@ -148,7 +148,7 @@ window.installChartLayout=({frame,api,current,activate,holdings,executions,isKno
   if(c.epoch&&[1,3,5,10,15,60,480].includes(c.interval)&&!(c.interval===480&&c.session==='rth')){
    try{
     const p=await api(`portfolio/stock-chart-latest/${c.cid}?interval=${c.interval}&session=${c.session}&epoch=${encodeURIComponent(c.epoch)}`,undefined,AbortSignal.any([signal,AbortSignal.timeout(800)]));
-    if(p.con_id===c.cid&&p.interval===c.interval&&p.session===c.session&&p.account_epoch===c.epoch&&(p.bars?.length||WheelChartStream.optionSession(p))&&Number.isFinite(p.server_time))return p;
+    if(p.con_id===c.cid&&p.interval===c.interval&&p.session===c.session&&p.account_epoch===c.epoch&&WheelChartStream.canOpen(p)&&Number.isFinite(p.server_time))return p;
    }catch(error){if(signal.aborted)throw error;}
   }
   return null;
