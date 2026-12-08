@@ -74,9 +74,19 @@ final class ChartInstrumentSearch {
         invalidate(); let token = revision, name = ticker; busy = true
         defer { if token == revision { busy = false } }
         do {
-            let response = try await read("api/portfolio/chart-contracts", items(["q": name]))
-            guard token == revision else { return }
-            results = (response["contracts"] as? [[String: Any]] ?? []).compactMap(ChartInstrument.init)
+            let terms = ContractLabel.optionName(name)
+            let query = terms.map { ["type": "OPT", "q": $0.root, "expiration": $0.expiration,
+                                     "right": $0.right, "strike": String($0.strike)] } ?? ["q": name]
+            let response = try await read("api/portfolio/chart-contracts", items(query))
+            guard token == revision, name == ticker else { return }
+            let found = (response["contracts"] as? [[String: Any]] ?? []).compactMap(ChartInstrument.init)
+            if let terms {
+                guard found.count == 1, let contract = found.first, contract.type == "OPT",
+                      contract.symbol == terms.root, terms.matches(expiration: contract.expiration, strike: contract.strike, right: contract.right) else {
+                    message = "Exact option unavailable or ambiguous."; return
+                }
+            }
+            results = found
             if results.isEmpty { message = "No matching contract." }
         } catch { if token == revision { message = connectionMessage(error) } }
     }
@@ -96,7 +106,11 @@ final class ChartInstrumentSearch {
         }
         currentOption = contract
         right = ContractLabel.rightCode(contract.right) ?? "C"
-        if expirations.isEmpty { await loadDates(preferred: contract, read: read) }
+        if loadedSymbol != ticker || expirations.isEmpty { await loadDates(preferred: contract, read: read) }
+        else if expirations.contains(contract.expiration) {
+            expiration = contract.expiration
+            await loadStrikes(preferredStrike: contract.strike, read: read)
+        }
     }
     private static func validUnderlying(_ symbol: String) -> Bool {
         symbol.range(of: #"^[A-Z][A-Z0-9.]{0,11}$"#, options: .regularExpression) != nil
@@ -130,12 +144,9 @@ final class ChartInstrumentSearch {
                 strike = preferredStrike
                 return
             }
-            let priceResponse = try? await read("api/options/stock-price", items(["tickers": name]))
-            guard token == revision else { return }
-            if let price = (priceResponse?["data"] as? [String: Double])?[name], price.isFinite, price > 0 {
-                strike = strikes.min { abs($0 - price) < abs($1 - price) }
-                message = String(format: "Underlying $%.2f · Nearest strike selected.", price)
-            } else { message = "Underlying price unavailable. Choose a strike." }
+            // Strike candidates come from cached chain metadata. A symbol quote
+            // is unnecessary to choose one or to qualify the exact contract.
+            message = "Choose a strike. IB verifies the exact contract when you open the chart."
         } catch { if token == revision { message = connectionMessage(error) } }
     }
     func resolveFavorite(_ item: ChartInstrument, read: Read) async -> ChartInstrument? {

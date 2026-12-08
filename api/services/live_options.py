@@ -34,6 +34,7 @@ def validate(conn,contract,body,current):
     if not contract_allowed(conn, contract):
         raise ValueError('Live chart trading is not enabled for this account and asset')
     action=body.get('action')
+    if action == 'amend_original_entry': action = 'edit_entry'  # Identical per-asset entry checks.
     if action == 'reconcile_flat_history':
         # This action reads broker state and records a local boundary. It cannot send an order.
         return

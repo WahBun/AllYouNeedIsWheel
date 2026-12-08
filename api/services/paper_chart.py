@@ -385,6 +385,7 @@ class PaperChart:
             from api.services.chart_broker_orders import describe
             result['broker_pending_orders'].append(dict(order_id=order.orderId, price=price,
                 quantity=remaining, action=order.action, order_type=kind, status=status.status,
+                **({'limit_price': order.lmtPrice} if kind == 'STP LMT' and isinstance(order.lmtPrice, (int, float)) and math.isfinite(order.lmtPrice) and 0 < order.lmtPrice < 1e100 else {}),
                 chart_role=display_roles.get((order.orderRef, order.orderId, order.permId)) if order.clientId == conn.ib.client.clientId else None,
                 **(dict(client_id=order.clientId, perm_id=order.permId) | (describe(self.path, conn, trade) if order.clientId == conn.ib.client.clientId else {}))))
         recovery_contract = position.contract if position else contracts.contracts.get(cid)
@@ -983,6 +984,11 @@ class PaperChart:
                     and row['status'] in ('Submitted', 'PreSubmitted') and 0 < row['filled'] < row['quantity']):
                 result['partial_entry_cancel'] = dict(order_id=row['order_id'], client_id=trade.order.clientId,
                                                       perm_id=group['perms']['entry'])
+        if result.get('entry_editable') and not result.get('broker_pending') and not result.get('sync_error'):
+            from api.services.chart_original_entry import descriptor
+            original = descriptor(conn, account, cid, group, parent)
+            if original:
+                result['original_entry'] = original
         if inactive_day_history(self, conn, account, cid, group, result):
             result['inactive_day_history'] = True
         return result
@@ -1107,10 +1113,16 @@ class PaperChart:
             reply = dict(confirmed=True, status=result['status'])
             if result.get('recovery_message'): reply['message'] = result['recovery_message']
             return reply
-        authoritative = conn._bounded_order_read(conn.ib.reqOpenOrders, timeout_seconds=3)
+        original_edit = body.get('action') == 'amend_original_entry'
+        if original_edit:
+            # Capture IB's raw terms before inspecting SDK state, even after a disconnect.
+            from api.services.chart_order_tif import read
+            authoritative = read(conn, account, cid, body)
+        else:
+            authoritative = conn._bounded_order_read(conn.ib.reqOpenOrders, timeout_seconds=3)
         state = self.state(conn, cid)
         group = self.group(account, cid) or {}
-        if not state['known']:
+        if not state['known'] and not original_edit:
             return dict(confirmed=False, status='unknown')
         def resolved(status, message=None):
             # Retain the original broker-flat observation when replacing a legacy submit reply.
@@ -1128,6 +1140,14 @@ class PaperChart:
                     (json.dumps(dict(result, success=status != 'rejected', status=status, awaiting_broker=False, state=state,
                                      **(dict(message=message, recovery_message=message) if message else {}))), request_id, account))
             return dict(confirmed=True, status=status, **(dict(message=message) if message else {}))
+        if original_edit:
+            from api.services.chart_original_entry import reconcile
+            status = reconcile(conn, account, cid, body, group, authoritative)
+            if status == 'acknowledged' and group.get('pending_edit') == request_id and 'tif' in group:
+                group['tif'] = body['tif']
+            if status == 'reconciled':
+                return resolved(status, 'IB confirms the original order remains working at its previous terms; no request was resent.')
+            return resolved(status) if status else dict(confirmed=False, status='unknown')
         if body.get('action') == 'amend_exit_tif':
             from api.services.chart_order_tif import reconcile
             status = reconcile(conn, account, cid, body)
@@ -1791,6 +1811,10 @@ class PaperChart:
         if (not fresh.get('entry_editable') or fresh['edit_snapshot'] != current['edit_snapshot']
                 or option_replacement and (fresh.get('order_ref') != group['ref'] or paper_account(conn, True) != account)):
             raise ValueError('Order changed while validating; refresh chart')
+        if body.get('action') == 'amend_original_entry':
+            from api.services.chart_original_entry import amend
+            return amend(self, conn, account, cid, group, body, request_id,
+                         dict(price=float(amount), quantity=quantity, tif=tif))
         group['pending_edit'] = request_id
         self.save_group(account, cid, group)
         try:
@@ -2591,7 +2615,9 @@ class PaperChart:
             return self.submit_overnight_entry(conn, account, cid, contract, current, body, request_id)
         group = self.group(account, cid)
         close_amend=action=='amend' and (body.get('role')=='close' or self.legacy_close_amend(group,body))
-        if action == 'edit_entry':
+        if action in ('edit_entry', 'amend_original_entry'):
+            if action == 'amend_original_entry' and (body.get('cancel') or not current.get('original_entry')):
+                raise ValueError('Original standalone entry is no longer available')
             if not group: raise ValueError('No owned entry')
             return self.edit_entry(conn, account, cid, contract, current, group, body, request_id)
         if group and group.get('mode') == 'overnight_entry' and action == 'close':
@@ -2696,6 +2722,10 @@ class PaperChart:
             setattr(order,field,target);order.transmit=True
             self.modify_exit(conn,parent,order,field)
             return
+        if action == 'be' and 'reviewed_be_price' in body:
+            if (body.get('expected_ref') != current.get('order_ref') or body.get('expected_position') != current.get('position')
+                    or body.get('expected_snapshot') != current.get('edit_snapshot')):
+                raise ValueError('Position or order changed; review break-even again')
         if action == 'be' and contract.secType in ('STK', 'OPT'):
             if contract.secType == 'STK': self.require_no_call_reservation(conn, account, contract)
             if not current.get('sl'):
@@ -2712,6 +2742,8 @@ class PaperChart:
                 tick = Decimal(str(ticks[-1]))
                 sign = 1 if current['position'] > 0 else -1
                 target = price(float((Decimal(str(base))/tick).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR)*tick + sign*tick))
+                if 'reviewed_be_price' in body and body['reviewed_be_price'] != target:
+                    raise ValueError('Break-even price changed; review it again')
                 if group and current.get('unprotected_trim') and body.get('manual_stop_quantity') is True:
                     positions=conn._bounded_order_read(conn.ib.reqPositions,timeout_seconds=3)
                     opened=conn._bounded_order_read(conn.ib.reqAllOpenOrders,timeout_seconds=3)
@@ -2958,10 +2990,17 @@ class PaperChart:
                 tick=Decimal(str(ticks[-1])); sign=1 if current['position']>0 else -1
                 rounded=(Decimal(str(base))/tick).to_integral_value(rounding=ROUND_CEILING if sign>0 else ROUND_FLOOR)*tick
                 new_price=price(float(rounded+sign*tick))
+                if 'reviewed_be_price' in body and body['reviewed_be_price'] != new_price:
+                    raise ValueError('Break-even price changed; review it again')
             else: new_price=price(body.get('price'))
             if action=='be' and not group.get('lots') and group['side']*(current['sl']-new_price)>=0: return
             other=current['tp'] if role=='sl' else current['sl']
             if other>0 and group['side']*((other-new_price) if role=='sl' else (new_price-other))<=0: raise ValueError('TP and SL cannot cross')
+            if 'reviewed_legs' in body:
+                reviewed = sorted([[r['order_id'], r['price'], r['quantity'], r['filled']] for r in current['orders']
+                                   if r['role'].split('_')[0] == role and r['status'] in ('Submitted', 'PreSubmitted')])
+                if not reviewed or reviewed != body['reviewed_legs']:
+                    raise ValueError('The selected protection changed; review its current price')
             # Initial TP is held (transmit=False) until the last bracket leg.
             # A later amendment must be transmitted on its own.
             if body.get('order_id') is not None:
