@@ -110,7 +110,7 @@ class Dispatch(unittest.TestCase):
                 self.tick()
                 argv=self.dispatch.call_args.args[0]
                 self.assertEqual(argv[:3],[s.DOCKER,'exec',self.current[0]])
-                self.assertEqual(argv[-3:],['hmds',mode,self.local[mode][0]])
+                self.assertEqual(argv[-3:],['session-restart',mode,self.local[mode][0]])
                 for _ in range(8): self.tick()
                 self.assertEqual(self.dispatch.call_count,1)
 
@@ -129,3 +129,48 @@ class Dispatch(unittest.TestCase):
         self.rows['live'][1]='key'
         for _ in range(10): self.tick()
         self.dispatch.assert_not_called()
+
+    def both_rules(self, elapsed, failures):
+        import json
+        from ops import paper_gateway_watchdog as paper
+        self.clock = self.start + elapsed
+        root = self.path.parent
+        (root / 'logs').mkdir(exist_ok=True)
+        (root / 'logs/paper-history-health.json').write_text(json.dumps({
+            'failures': [[self.start + t, contract] for t, contract in failures]}))
+        with patch.object(paper, 'paper_selected', return_value=True), patch.object(paper, 'unsafe_orders', return_value=False):
+            paper.run_once(SimpleNamespace(state_dir=root, project=root, check_only=False))
+        return json.loads(self.path.read_text())
+
+    def test_yellow_then_passive_rule_at_280_seconds_and_cooldown_boundary(self):
+        self.start = self.clock
+        self.out = {'paper': 'stalled', 'live': 'no_warning'}
+        for t in (0, 20, 40, 60):
+            state = self.both_rules(t, [])
+        self.assertEqual(state['paper_last_attempt'], self.start + 60)
+        self.assertEqual(self.dispatch.call_args.args[0][-3:], ['session-restart', 'paper', '22'])
+        self.out['paper'] = 'bars'
+        self.both_rules(120, [])
+        state = self.both_rules(340, [(150, 1), (240, 2), (340, 1)])
+        self.assertEqual(self.dispatch.call_count, 1)
+        self.assertEqual(state['paper_last_attempt'], self.start + 60)
+        failures = [(1650, 1), (1740, 2), (1859, 1)]
+        self.both_rules(1859, failures)
+        self.assertEqual(self.dispatch.call_count, 1)
+        state = self.both_rules(1860, failures)
+        self.assertEqual(self.dispatch.call_count, 2)
+        self.assertEqual(self.dispatch.call_args.args[0][-1], 'history')
+        self.assertEqual(state['paper_last_attempt'], self.start + 1860)
+
+    def test_passive_then_both_yellow_only_live_can_restart_during_paper_cooldown(self):
+        self.start = self.clock
+        self.out = dict.fromkeys(s.PORTS, 'no_warning')
+        self.both_rules(0, [(-200, 1), (-100, 2), (0, 1)])
+        self.assertEqual(self.dispatch.call_args.args[0][-1], 'history')
+        self.out = dict.fromkeys(s.PORTS, 'stalled')
+        for t in (60, 80, 100, 120, 140, 160, 180, 200):
+            state = self.both_rules(t, [])
+        self.assertEqual(self.dispatch.call_count, 2)
+        self.assertEqual(self.dispatch.call_args.args[0][-3:], ['session-restart', 'live', '11'])
+        self.assertEqual(state['paper_last_attempt'], self.start)
+        self.assertEqual(state['live_last_attempt'], self.start + 120)

@@ -21,6 +21,7 @@ PRIVATE = Path.home() / 'Library/Application Support/Wheel'
 LOCAL_INTERVAL = 12
 BROKER_INTERVAL = 60
 OUTAGE_SECONDS = 60
+RESTART_COOLDOWN = 1800
 AUTH_PHASES = {'auth', 'key', 'reauth'}
 
 
@@ -209,21 +210,41 @@ def classify_sessions(state, readings, rows, planned, observed):
 
 def recovery_target(choices, readings, details, state):
     if choices['live'] == 'recover':
-        peer_process, peer_phase = details['paper']
-        peer_busy = peer_phase != 'complete' or peer_process not in ('running', 'absent') or state['paper'].get('await_login')
-        independent_failure = readings['paper'] == 'healthy' or (
-            details['live'][0] == 'absent' and readings['paper'] in ('offline', 'upstream'))
-        if independent_failure and not peer_busy:
+        if readings['paper'] != 'healthy' or details['paper'] != ('running', 'complete'):
+            choices['live'] = 'waiting_for_independent_evidence'
+        elif details['live'] != ('running', 'complete'):
+            choices['live'] = 'manual_live_recovery'
+        else:
             return 'live'
-        choices['live'] = 'waiting_for_independent_evidence'
     elif choices['paper'] == 'recover' and readings['live'] == 'healthy':
         return 'paper'
     return None
 
 
-def recover(cid, mode, *, history=False):
-    if mode == 'live':
-        return run([DOCKER, 'restart', cid], timeout=40)[0]
+def cooling_down(last_attempt, now):
+    return last_attempt is not None and now - last_attempt < RESTART_COOLDOWN
+
+
+def record_attempt(state, mode, now):
+    # All callers hold the same LaunchAgent lock and save before dispatch.
+    state[mode]['attempted'] = True
+    state[mode + '_last_attempt'] = state['last_action'] = now
+
+
+def isolated_restart(cid, mode, pid, *, api_outage=False):
+    if mode not in PORTS or not isinstance(pid, str) or not re.fullmatch(r'[1-9][0-9]*', pid):
+        return False
+    if api_outage and mode != 'live':
+        return False
+    return run([DOCKER, 'exec', cid, 'bash', '-c', SCRIPT.read_text(), 'watchdog',
+                'live-api' if api_outage else 'session-restart', mode, pid], timeout=15)[0]
+
+
+def recover(cid, mode, *, history=False, expected_pid=None):
+    if mode == 'live' and not history:
+        return isolated_restart(cid, mode, expected_pid, api_outage=True)
+    if mode != 'paper':
+        return False
     return run([DOCKER, 'exec', cid, 'bash', '-c', SCRIPT.read_text(), 'watchdog',
                 'history' if history else 'recover'], timeout=15)[0]
 
@@ -307,7 +328,7 @@ def check(path, check_only=False, *, scheduled=False, history_project=None):
             if plans:
                 print('Historical data:', ' '.join(f'{m}={evidence.get(m, "unknown")}' for m in plans))
             if history_ready:
-                return current, state.get('last_action', 0)
+                return current, state.get('paper_last_attempt')
             return None
         action = recovery_target(choices, readings, details, state)
         if (not planned and all(readings[m] in ('offline', 'upstream') and details[m] == ('running', 'complete')
@@ -327,16 +348,21 @@ def check(path, check_only=False, *, scheduled=False, history_project=None):
                 return None
             if (same_processes and latest_counts is not None and confirm == readings
                     and detail == details and not maintenance(time.time())):
-                last_attempt = state.get(action + '_last_attempt', 0)
-                if now - last_attempt < 1800:
+                pid = latest_local.get(action, ['none'])[0]
+                if action == 'live' and (not pid.isdecimal() or latest_counts.get(pid) != 1):
+                    choices[action] = 'manual_live_recovery'
+                    state[action].pop('outage_since', None)
+                elif action == 'live' and unsafe_orders(history_project or SCRIPT.parent.parent):
+                    choices[action] = 'blocked_by_orders'
+                    state[action].pop('outage_since', None)
+                elif cooling_down(state.get(action + '_last_attempt'), now):
                     choices[action] = 'cooldown'
                     state[action].pop('outage_since', None)
                 else:
-                    state[action]['attempted'] = True
-                    state[action + '_last_attempt'] = now
-                    state['last_action'] = now
+                    record_attempt(state, action, now)
                     save(path, state)
-                    ok = recover(cid, action)
+                    ok = (recover(cid, action, expected_pid=pid) if action == 'live'
+                          else recover(cid, action))
                     choices[action] = 'restart_requested' if ok else 'restart_unconfirmed'
                     state[action].pop('outage_since', None)
             else:
@@ -363,7 +389,7 @@ def check(path, check_only=False, *, scheduled=False, history_project=None):
             if outcome != 'restart':
                 continue
             # Share the per-mode restart cooldown with the existing session and Paper watchdogs.
-            if (now - state.get(mode + '_last_attempt', 0) < 1800 or unsafe_orders(history_project)
+            if (cooling_down(state.get(mode + '_last_attempt'), now) or unsafe_orders(history_project)
                     or maintenance(time.time()) or target() != current
                     or session_rows(cid, 'local-status', 3).get(mode) != [pid, 'open']
                     or (gateway_dialogs.window_counts(DOCKER, cid) or {}).get(pid) != 1):
@@ -373,11 +399,9 @@ def check(path, check_only=False, *, scheduled=False, history_project=None):
             # cannot submit a second restart. Only a valid history response releases it.
             inc.clear()
             inc['attempted'] = True
-            state[mode]['attempted'] = True
-            state[mode + '_last_attempt'] = state['last_action'] = time.time()
+            record_attempt(state, mode, time.time())
             save(path, state)
-            ok, _ = run([DOCKER, 'exec', cid, 'bash', '-c', SCRIPT.read_text(), 'watchdog',
-                         'hmds', mode, pid], timeout=15)
+            ok = isolated_restart(cid, mode, pid)
             choices[mode] = 'history_restart_requested' if ok else 'history_restart_unconfirmed'
             action = mode
         if state.get('status') != choices:
@@ -385,7 +409,7 @@ def check(path, check_only=False, *, scheduled=False, history_project=None):
         state['status'] = choices
         save(path, state)
         if history_ready and not action and not incidents['paper'].get('attempted'):
-            return current, state.get('last_action', 0)
+            return current, state.get('paper_last_attempt')
     except (ValueError, TypeError, AttributeError, KeyError, OSError, ImportError) as err:
         print('Gateway session check unavailable:', type(err).__name__, flush=True)
     return None
