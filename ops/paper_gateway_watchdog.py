@@ -46,7 +46,7 @@ def run_once(args, scheduled=False):
         except BlockingIOError:
             return
         session_path = args.state_dir / 'sessions.json'
-        ready = sessions.check(session_path, args.check_only, scheduled=scheduled)
+        ready = sessions.check(session_path, args.check_only, scheduled=scheduled, history_project=args.project)
         if ready is None:
             return
         current, last_session_action = ready
@@ -106,7 +106,7 @@ def main():
 
     # The installed 60-second LaunchAgent also relaunches us after an exit.
     # Keep its single worker responsive between broker probes; never hold the lock while sleeping.
-    sources = [Path(__file__), Path(sessions.__file__), Path(sessions.gateway_dialogs.__file__), sessions.SCRIPT, Path(__file__).with_name('docker_watchdog.py')]
+    sources = [Path(__file__), Path(sessions.__file__), Path(sessions.gateway_dialogs.__file__), Path(sessions.history.__file__), sessions.SCRIPT, Path(__file__).with_name('docker_watchdog.py')]
     initial = [p.stat().st_mtime_ns for p in sources]
     while True:
         started = time.monotonic()

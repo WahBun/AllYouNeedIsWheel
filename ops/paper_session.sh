@@ -82,6 +82,30 @@ if [[ $1 = observe || $1 = observe-events ]]; then
     exit
 fi
 
+# Confirmed history outage only: restart one JVM under its existing IBC wrapper.
+if [[ $1 = hmds || $1 = check-hmds ]]; then
+    mode=$2; expected=$3
+    [[ $mode = live || $mode = paper ]]
+    ini="${IBC_INI}_$mode"; settings="${TWS_SETTINGS_PATH}_$mode"
+    [[ $expected =~ ^[1-9][0-9]*$ && $(java_pids "$mode") = "$expected" ]]
+    wrapper=$(wrapper_pids "$mode")
+    [[ $wrapper =~ ^[1-9][0-9]*$ && $(cat "/tmp/pid_$mode") = "$wrapper" ]]
+    [[ $(ps -o ppid= -p "$expected" | tr -d ' ') = "$wrapper" ]]
+    has_arg "$expected" "-DjtsConfigDir=$settings"
+    grep -Fzxq "TRADING_MODE=$mode" "/proc/$expected/environ"
+    grep -Eiq "^TradingMode=$mode[[:space:]]*$" "$ini"
+    [[ $(login_phase "$mode") = complete ]]
+    token=$(tr '\0' '\n' < "/proc/$expected/cmdline" | sed -n 's/^-Dibcsessionid=//p')
+    [[ $token =~ ^[a-zA-Z0-9_-]+$ && -w $settings && ! -e $settings/COLDRESTART$token ]]
+    if [[ $1 = check-hmds ]]; then echo "$mode identity verified"; exit; fi
+    exec 9>"/tmp/wheel-recover-$mode.lock"
+    flock -n 9
+    has_arg "$expected" "$ini" && has_arg "$expected" "-Dibcsessionid=$token" || exit 1
+    (set -C; : > "$settings/COLDRESTART$token") || exit 1
+    if ! kill -TERM "$expected"; then rm -f -- "$settings/COLDRESTART$token"; exit 1; fi
+    exit
+fi
+
 [[ $1 = recover || $1 = history ]]
 exec 9>/tmp/wheel-recover-paper.lock
 flock -n 9

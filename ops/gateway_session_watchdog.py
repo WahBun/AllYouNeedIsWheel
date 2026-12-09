@@ -9,8 +9,8 @@ import re
 import time
 from zoneinfo import ZoneInfo
 
-from ops import gateway_dialogs
-from ops.docker_watchdog import run, save
+from ops import gateway_dialogs, gateway_history_watchdog as history
+from ops.docker_watchdog import run, save, unsafe_orders
 
 DOCKER = os.environ.get('WHEEL_DOCKER_CLI', '/usr/local/bin/docker')
 CONTAINER = 'wheel-gateway-dual'
@@ -54,7 +54,7 @@ def matches_account(mode, expected, accounts):
     return expected in accounts and all(a.startswith('U') for a in accounts)
 
 
-async def probe(mode, profile):
+async def probe(mode, profile, history_plan=None, evidence=None):
     from ib_async import IB
     port = PORTS[mode]
     client_id = PROBE_CLIENT_IDS[mode]
@@ -71,6 +71,9 @@ async def probe(mode, profile):
     ib = IB()
     # The normal app resubscribes to account summary after 1102. This probe has no subscriptions.
     ib.errorEvent -= ib._onError
+    farms = history.Farms()
+    if history_plan:
+        ib.errorEvent += farms.notice
     errors = []
     ib.errorEvent += lambda req, code, *_: errors.append(code)
     api_errors = []
@@ -84,7 +87,12 @@ async def probe(mode, profile):
         connectivity = [code for code in errors if code in (1100, 1101, 1102)]
         if connectivity[-1:] == [1100]:
             return 'upstream'
-        return 'healthy' if abs(reply.timestamp() - time.time()) < 60 else 'unknown'
+        if abs(reply.timestamp() - time.time()) >= 60:
+            return 'unknown'
+        if history_plan:
+            end, latched = history_plan
+            evidence[mode] = await history.sample(ib, farms, end, latched)
+        return 'healthy'
     except (ConnectionError, TimeoutError, EOFError):
         if 326 in errors:
             return 'client_id_in_use'
@@ -96,10 +104,10 @@ async def probe(mode, profile):
         ib.disconnect()
 
 
-async def probes():
+async def probes(plans=None, evidence=None):
     path = Path(os.environ.get('WHEEL_ACCOUNT_PROFILES', PRIVATE / 'account-profiles.json'))
     profiles = json.loads(path.read_text())
-    results = await asyncio.gather(*(probe(m, profiles[m]) for m in PORTS), return_exceptions=True)
+    results = await asyncio.gather(*(probe(m, profiles[m], (plans or {}).get(m), evidence) for m in PORTS), return_exceptions=True)
     return {m: value if isinstance(value, str) else 'unknown' for m, value in zip(PORTS, results)}
 
 
@@ -220,7 +228,7 @@ def recover(cid, mode, *, history=False):
                 'history' if history else 'recover'], timeout=15)[0]
 
 
-def check(path, check_only=False, *, scheduled=False):
+def check(path, check_only=False, *, scheduled=False, history_project=None):
     """Called under the existing LaunchAgent lock. Return a healthy target for history repair."""
     # ib_async diagnostics may include broker identifiers. Persist only statuses.
     logging.getLogger('ib_async').setLevel(logging.CRITICAL)
@@ -252,11 +260,30 @@ def check(path, check_only=False, *, scheduled=False):
                 state.get(mode, {}).pop('outage_since', None)
         started_check = time.time()
         active = any('outage_since' in state.get(m, {}) for m in PORTS)
+        incidents = state.setdefault('hmds', {})
+        pending = any('since' in v and not v.get('attempted') for v in incidents.values())
+        interval = history.SAMPLE_SECONDS if pending else BROKER_INTERVAL
         if (scheduled and not check_only and not active and local == state.get('local')
-                and 0 <= started_check - state.get('last_probe', 0) < BROKER_INTERVAL):
+                and 0 <= started_check - state.get('last_probe', 0) < interval):
             return None
 
-        readings = asyncio.run(probes())
+        evidence, plans = {}, {}
+        end = None
+        if history_project is not None and not maintenance(started_check):
+            try:
+                end = history.trading_window(started_check)
+            except (ImportError, ValueError, KeyError, OSError, RuntimeError):
+                # A missing exchange calendar must not disable the existing connectivity watchdog.
+                end = None
+        mono = time.monotonic()
+        for mode in PORTS:
+            inc = incidents.setdefault(mode, {})
+            age = mono - state.get('hmds_polled', {}).get(mode, -BROKER_INTERVAL)
+            due = history.SAMPLE_SECONDS if 'since' in inc and not inc.get('attempted') else BROKER_INTERVAL
+            if end and local.get(mode, [None, None])[1] == 'open' and (check_only or age < 0 or age >= due):
+                plans[mode] = (end, bool(inc.get('attempted')))
+                state.setdefault('hmds_polled', {})[mode] = mono
+        readings = asyncio.run(probes(plans, evidence)) if plans else asyncio.run(probes())
         rows = session_rows(cid, 'observe-events', 5) if local else {}
         if target() != current:
             return None
@@ -277,6 +304,8 @@ def check(path, check_only=False, *, scheduled=False):
                          and all(d == ('running', 'complete') for d in details.values()))
         if check_only:
             print('Gateway sessions:', ' '.join(f'{m}={choices[m]}' for m in PORTS))
+            if plans:
+                print('Historical data:', ' '.join(f'{m}={evidence.get(m, "unknown")}' for m in plans))
             if history_ready:
                 return current, state.get('last_action', 0)
             return None
@@ -318,11 +347,44 @@ def check(path, check_only=False, *, scheduled=False):
                 for m in PORTS:
                     proc, phase = detail.get(m, ('unknown', 'unknown'))
                     choices[m] = decision(m, confirm[m], proc, phase, state[m], time.monotonic(), protected)
+        for mode in PORTS:
+            if history_project is None:
+                break
+            inc = incidents[mode]
+            pid, ports = local.get(mode, ('none', 'closed'))
+            eligible = (not action and not planned and end and ports == 'open' and pid.isdecimal()
+                        and details[mode] == ('running', 'complete') and readings[mode] == 'healthy'
+                        and counts is not None and counts.get(pid) == 1)
+            if eligible and mode not in plans:
+                continue
+            scope = [*current, pid, end.isoformat()] if eligible else None
+            outcome = history.decide(inc, evidence.get(mode, 'unknown') if eligible else 'unknown',
+                                     scope, time.monotonic())
+            if outcome != 'restart':
+                continue
+            # Share the per-mode restart cooldown with the existing session and Paper watchdogs.
+            if (now - state.get(mode + '_last_attempt', 0) < 1800 or unsafe_orders(history_project)
+                    or maintenance(time.time()) or target() != current
+                    or session_rows(cid, 'local-status', 3).get(mode) != [pid, 'open']
+                    or (gateway_dialogs.window_counts(DOCKER, cid) or {}).get(pid) != 1):
+                inc.clear()
+                continue
+            # Record before dispatch so a lost response, login prompt or monitor restart
+            # cannot submit a second restart. Only a valid history response releases it.
+            inc.clear()
+            inc['attempted'] = True
+            state[mode]['attempted'] = True
+            state[mode + '_last_attempt'] = state['last_action'] = time.time()
+            save(path, state)
+            ok, _ = run([DOCKER, 'exec', cid, 'bash', '-c', SCRIPT.read_text(), 'watchdog',
+                         'hmds', mode, pid], timeout=15)
+            choices[mode] = 'history_restart_requested' if ok else 'history_restart_unconfirmed'
+            action = mode
         if state.get('status') != choices:
             print('Gateway sessions:', ' '.join(f'{m}={choices[m]}' for m in PORTS), flush=True)
         state['status'] = choices
         save(path, state)
-        if history_ready:
+        if history_ready and not action and not incidents['paper'].get('attempted'):
             return current, state.get('last_action', 0)
     except (ValueError, TypeError, AttributeError, KeyError, OSError, ImportError) as err:
         print('Gateway session check unavailable:', type(err).__name__, flush=True)
