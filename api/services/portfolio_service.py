@@ -5,6 +5,7 @@ Manages portfolio data and calculations
 
 import logging
 from config import Config
+from core.portfolio_futures import sample_cached_futures
 from api.services.connection_manager import get_shared_connection
 import traceback
 from api.services.portfolio_stock_range import add_stock_ranges
@@ -240,6 +241,7 @@ class PortfolioService:
             if not portfolio:
                 return None
 
+            sample_cached_futures(conn, portfolio)
             add_stock_ranges(conn, portfolio)
             return {
                 'summary': self._summary_from_portfolio(portfolio),
