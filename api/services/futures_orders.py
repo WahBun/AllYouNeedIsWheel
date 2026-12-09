@@ -116,7 +116,8 @@ def futures_orders(conn, completed=False, db_path=None, status_snapshot=None):
         if not supported or o.account != account:
             continue
         filled = float(s.filled or 0)
-        fills = list({f.execution.execId:f for f in trade.fills if f.execution.acctNumber == account and f.contract.conId == c.conId}.values())
+        scoped_fills = [f for f in trade.fills if f.execution.acctNumber == account and f.contract.conId == c.conId]
+        fills = list({f.execution.execId: f for f in scoped_fills}.values())
         if fills:
             filled = max(filled, sum(float(f.execution.shares) for f in fills))
         if completed and not filled:
@@ -139,8 +140,15 @@ def futures_orders(conn, completed=False, db_path=None, status_snapshot=None):
             filled=filled,avg_fill_price=average or None,
             fill_time=max(f.time for f in fills).isoformat() if fills else None,fill_action=o.action,
             order_type=o.orderType,currency=c.currency,contract_multiplier='1' if c.secType == 'STK' else c.multiplier)
-        metadata = IBConnection._fill_metadata(fills, filled)
+        external_future = completed and c.secType == 'FUT' and c.currency == 'USD' and not chart_owned
+        # Let the broker evidence check see duplicates and corrections before deduplication.
+        metadata = IBConnection._fill_metadata(scoped_fills if external_future else fills, filled)
         result[identity].update(metadata)
+        if (external_future and perm > 0 and metadata['realized_pnl'] is not None
+                and metadata.get('avg_fill_price') is not None and metadata['fill_action'] == o.action
+                and all(f.execution.execId and f.execution.permId == perm for f in scoped_fills)):
+            # IB reports realized P&L on exits, including breakeven. The amount is already net.
+            result[identity]['intent'] = 'CLOSE'
         ref = o.orderRef
         request = journal.get(ref)
         if (request and chart_owned and o.orderId in request.get('tif_ids', [])
