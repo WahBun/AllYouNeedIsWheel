@@ -10,7 +10,7 @@ from api.services.chart_contracts import contracts
 logger = logging.getLogger(__name__)
 
 
-def _merge_manual_option_fills(fills, saved, reports, fees):
+def _merge_execution_fills(fills, saved, reports, fees):
     """Merge one broker order without counting a repeated callback or correction twice."""
     from core.connection import IBConnection
     from core.execution_evidence import groups as execution_groups
@@ -110,10 +110,14 @@ def saved_chart_orders(conn, path, known_orders, *, cached_only=False, manual_fi
                 by_perm.setdefault(e.permId, []).append(fill)
         for perm, fills in by_perm.items():
             contract = fills[0].contract
-            if not all(f.contract.secType == 'OPT' and f.contract.currency == 'USD'
-                       and f.contract.conId == contract.conId > 0 and not f.execution.orderRef for f in fills):
+            # Gateway can replay executions without the corresponding completed
+            # Trade after reconnect. A futures fill carries its own contract and permId.
+            if contract.secType not in ('OPT', 'FUT') or not all(
+                    f.contract.secType == contract.secType and f.contract.currency == 'USD'
+                    and f.contract.conId == contract.conId > 0
+                    and (contract.secType == 'FUT' or not f.execution.orderRef) for f in fills):
                 continue
-            merged = _merge_manual_option_fills(fills, groups.get(perm, []), reports, fees)
+            merged = _merge_execution_fills(fills, groups.get(perm, []), reports, fees)
             # A multi-day order may have earlier partial fills already in Flex.
             groups[perm] = [mark for mark in merged if mark['stamp'] >= manual_fills_since]
             manual_contracts[perm] = contract
@@ -147,8 +151,11 @@ def saved_chart_orders(conn, path, known_orders, *, cached_only=False, manual_fi
         quantity = sum(f['quantity'] for f in fills)
         price = sum(f['quantity'] * f['price'] for f in fills) / quantity
         prefix = {'OPT': 'opt', 'STK': 'stk', 'FUT': 'fut'}[contract.secType]
+        ticker = contract.symbol
+        if contract.secType == 'FUT' and perm in manual_contracts:
+            ticker = contract.localSymbol or ticker
         row = dict(id=f'ib-{prefix}-{perm}', perm_id=perm, con_id=cid,
-                   ticker=contract.symbol, local_symbol=contract.localSymbol,
+                   ticker=ticker, local_symbol=contract.localSymbol,
                    option_type=('CALL' if contract.right == 'C' else 'PUT') if contract.secType == 'OPT'
                    else 'STOCK' if contract.secType == 'STK' else 'FUTURE',
                    strike=contract.strike, expiration=contract.lastTradeDateOrContractMonth,
