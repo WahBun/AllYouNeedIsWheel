@@ -1,6 +1,6 @@
 # Run with bash inside the managed native dual image. Never signal a wrapper.
 set -eu
-[[ ${TRADING_MODE:-} = both && ${TWS_SETTINGS_PATH:-} = /sessions/settings ]]
+[[ ${TRADING_MODE:-} = both && ${TWS_SETTINGS_PATH:-} = /sessions/settings ]] || exit 1
 launcher="$IBC_PATH/scripts/ibcstart.sh"
 ini="${IBC_INI}_paper"
 settings="${TWS_SETTINGS_PATH}_paper"
@@ -82,25 +82,40 @@ if [[ $1 = observe || $1 = observe-events ]]; then
     exit
 fi
 
-# Confirmed history outage only: restart one JVM under its existing IBC wrapper.
-if [[ $1 = hmds || $1 = check-hmds ]]; then
+# Restart one verified JVM under its existing IBC wrapper. Never signal PID 1.
+if [[ $1 = session-restart || $1 = live-api || $1 = check-session ]]; then
     mode=$2; expected=$3
-    [[ $mode = live || $mode = paper ]]
+    [[ $mode = live || $mode = paper ]] || exit 1
+    [[ $1 != live-api || $mode = live ]] || exit 1
     ini="${IBC_INI}_$mode"; settings="${TWS_SETTINGS_PATH}_$mode"
-    [[ $expected =~ ^[1-9][0-9]*$ && $(java_pids "$mode") = "$expected" ]]
+    [[ $expected =~ ^[1-9][0-9]*$ && $(java_pids "$mode") = "$expected" ]] || exit 1
     wrapper=$(wrapper_pids "$mode")
-    [[ $wrapper =~ ^[1-9][0-9]*$ && $(cat "/tmp/pid_$mode") = "$wrapper" ]]
-    [[ $(ps -o ppid= -p "$expected" | tr -d ' ') = "$wrapper" ]]
+    [[ $wrapper =~ ^[1-9][0-9]*$ && $(cat "/tmp/pid_$mode") = "$wrapper" ]] || exit 1
+    [[ $(ps -o ppid= -p "$expected" | tr -d ' ') = "$wrapper" ]] || exit 1
     has_arg "$expected" "-DjtsConfigDir=$settings"
     grep -Fzxq "TRADING_MODE=$mode" "/proc/$expected/environ"
     grep -Eiq "^TradingMode=$mode[[:space:]]*$" "$ini"
-    [[ $(login_phase "$mode") = complete ]]
+    [[ $(login_phase "$mode") = complete ]] || exit 1
     token=$(tr '\0' '\n' < "/proc/$expected/cmdline" | sed -n 's/^-Dibcsessionid=//p')
-    [[ $token =~ ^[a-zA-Z0-9_-]+$ && -w $settings && ! -e $settings/COLDRESTART$token ]]
-    if [[ $1 = check-hmds ]]; then echo "$mode identity verified"; exit; fi
+    [[ $token =~ ^[a-zA-Z0-9_-]+$ && -w $settings && ! -e $settings/COLDRESTART$token ]] || exit 1
+    if [[ $1 = check-session ]]; then echo "$mode identity verified"; exit; fi
     exec 9>"/tmp/wheel-recover-$mode.lock"
     flock -n 9
     has_arg "$expected" "$ini" && has_arg "$expected" "-Dibcsessionid=$token" || exit 1
+    if [[ $1 = live-api ]]; then
+        # If the Live relay alone is missing, repairing it avoids a fresh login.
+        # A running supervisor retries its own listener; do not duplicate it.
+        listeners=$(awk '$4 == "0A" {split($2, a, ":"); print a[length(a)]}' /proc/net/tcp /proc/net/tcp6)
+        if ! grep -Fxq 0FA3 <<< "$listeners"; then
+            [[ -z ${SSH_TUNNEL:-} && -x $SCRIPT_PATH/run_socat.sh ]] || exit 1
+            for pid in $(pgrep -x run_socat.sh || true); do
+                if grep -Fzxq 'SOCAT_PORT=4003' "/proc/$pid/environ" 2>/dev/null; then exit 1; fi
+            done
+            TRADING_MODE=live SOCAT_PORT=4003 API_PORT=4001 nohup setsid "$SCRIPT_PATH/run_socat.sh" \
+                9>&- </dev/null >/proc/1/fd/1 2>/proc/1/fd/2 &
+            exit
+        fi
+    fi
     (set -C; : > "$settings/COLDRESTART$token") || exit 1
     if ! kill -TERM "$expected"; then rm -f -- "$settings/COLDRESTART$token"; exit 1; fi
     exit

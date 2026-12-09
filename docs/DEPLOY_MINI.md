@@ -140,8 +140,27 @@ It asks the affected session's IBC wrapper to restart only that Gateway.
 The peer and the shared container stay running. Reauthentication may require
 IB Key. The watchdog records the attempt before dispatch, makes no second
 history restart for this incident, and requires a successful history response
-to rearm. Each session also has a 30-minute restart cooldown.
+to rearm. Both history rules read the same per-session restart time in `sessions.json`.
+Even after a successful probe, the passive Paper history rule and the inactive-farm
+rule must both wait 30 minutes after the last Paper attempt. A Live attempt does
+not start or extend the Paper cooldown.
 
 Use **Deploy only** for this change. The installed watchdog reloads its updated
 files automatically. Its existing `--check-only` mode reports historical probe
 results without requesting a restart.
+
+## Live connectivity and the legacy relay
+
+A confirmed Live API outage can only request a Live recovery. The watchdog
+requires a healthy Paper peer, a single identified Live JVM and a completed
+login. After checking the current process again and checking for unresolved
+local order changes, it asks the Live IBC wrapper to restart its own JVM.
+If the native Live forwarding process and its listener have both disappeared,
+it starts only the native Live forwarder instead. A missing or ambiguous JVM
+requires manual investigation. This path never restarts the shared container.
+
+The old Mini LaunchAgent `com.wahbun.wheel.paper-relay` targets the retired
+`ib-gateway` container. Leave it disabled on a dual-session installation.
+Its original plist can be retained for rollback. The current Paper forwarder
+runs inside the dual container. The Docker Desktop health check and native
+Gateway maintenance schedules are separate from these per-session rules.

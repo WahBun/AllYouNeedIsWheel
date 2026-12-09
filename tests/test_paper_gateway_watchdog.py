@@ -13,21 +13,21 @@ class PaperRecoveryTests(unittest.TestCase):
         return {'failures': [[100, 1], [200, 2], [300, 1]]}
 
     def test_requires_sustained_multi_contract_timeouts(self):
-        self.assertEqual(w.decision(self.evidence(), {}, 301), 'restart')
+        self.assertEqual(w.decision(self.evidence(), {}, 301, None), 'restart')
         for samples in ([[100,1],[200,1],[300,1]], [[200,1],[250,2],[300,1]], [[100,1],[300,2]]):
-            self.assertEqual(w.decision({'failures':samples}, {}, 301), 'observing')
-        self.assertEqual(w.decision(self.evidence(), {}, 500), 'idle')
+            self.assertEqual(w.decision({'failures':samples}, {}, 301, None), 'observing')
+        self.assertEqual(w.decision(self.evidence(), {}, 500, None), 'idle')
 
     def test_one_attempt_per_outage_even_after_cooldown(self):
         state={'latched':True,'last_attempt':10,'attempts':[10]}
-        self.assertEqual(w.decision(self.evidence(),state,301),'waiting_for_recovery')
-        self.assertEqual(w.decision({'failures':[[3800,1],[3900,2],[4000,1]]},state,4001),'waiting_for_recovery')
-        self.assertEqual(w.decision({'success':4002,'failures':[]},state,4002),'idle')
+        self.assertEqual(w.decision(self.evidence(),state,301,10),'waiting_for_recovery')
+        self.assertEqual(w.decision({'failures':[[3800,1],[3900,2],[4000,1]]},state,4001,10),'waiting_for_recovery')
+        self.assertEqual(w.decision({'success':4002,'failures':[]},state,4002,10),'idle')
         self.assertFalse(state['latched'])
 
     def test_limits_survive_monitor_restart(self):
-        self.assertEqual(w.decision(self.evidence(),{'attempts':[50]},301),'cooldown')
-        self.assertEqual(w.decision(self.evidence(),{'attempts':[-4000,-2000]},301),'daily_limit')
+        self.assertEqual(w.decision(self.evidence(),{'attempts':[]},301,50),'cooldown')
+        self.assertEqual(w.decision(self.evidence(),{'attempts':[-4000,-2000]},301,-2000),'daily_limit')
 
     def test_health_success_clears_failures_and_live_never_records(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(h,'PATH',Path(folder)/'health.json'):

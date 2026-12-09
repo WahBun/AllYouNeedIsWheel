@@ -76,6 +76,7 @@ class GatewaySessionTests(unittest.TestCase):
         self.login = {m: ['2026-11-18T08:00:00', '-'] for m in w.PORTS}
         for name, fake in [
             ('target', lambda: self.generation),
+            ('unsafe_orders', lambda _: False),
             ('probes', AsyncMock(side_effect=lambda: self.readings.copy())),
             ('inspect_sessions', lambda _: self.details),
             ('session_rows', lambda cid, op, fields: self.local.copy() if op == 'local-status' else
@@ -113,7 +114,7 @@ class GatewaySessionTests(unittest.TestCase):
         self.tick(6)
         self.generation = (self.generation[0], self.now)
         self.tick(10)
-        w.recover.assert_called_once_with(self.generation[0], 'live')
+        w.recover.assert_called_once_with(self.generation[0], 'live', expected_pid='22')
         self.readings['live'] = 'healthy'
         self.tick()
         self.assertNotIn('attempted', json.loads(self.state.read_text())['live'])
@@ -164,8 +165,11 @@ class GatewaySessionTests(unittest.TestCase):
                 self.tick()
                 w.recover.reset_mock()
                 self.readings[m] = 'offline'
-                self.local[m] = ['none', 'closed']
-                self.details[m] = ('absent', 'complete')
+                if m == 'paper':
+                    self.local[m] = ['none', 'closed']
+                    self.details[m] = ('absent', 'complete')
+                else:
+                    self.local[m] = ['22', 'closed']
                 start = self.now
                 self.tick(5, scheduled=True)
                 self.now = start + 59.9
@@ -173,7 +177,8 @@ class GatewaySessionTests(unittest.TestCase):
                 w.recover.assert_not_called()
                 self.now = start + 60
                 self.tick(scheduled=True)
-                w.recover.assert_called_once_with(self.generation[0], m)
+                kwargs = {'expected_pid': '22'} if m == 'live' else {}
+                w.recover.assert_called_once_with(self.generation[0], m, **kwargs)
                 self.readings[m] = 'healthy'
                 self.local[m] = ['new', 'open']
                 self.details[m] = ('running', 'complete')
@@ -225,7 +230,7 @@ class GatewaySessionTests(unittest.TestCase):
         self.tick(5)
         w.recover.assert_not_called()
         self.tick()
-        w.recover.assert_called_once_with(self.generation[0], 'live')
+        w.recover.assert_called_once_with(self.generation[0], 'live', expected_pid='22')
 
     def test_pending_paper_key_blocks_both_restarts_including_a_live_exit(self):
         self.readings = dict.fromkeys(w.PORTS, 'offline')
@@ -237,7 +242,8 @@ class GatewaySessionTests(unittest.TestCase):
         self.readings['paper'] = 'healthy'
         self.details['paper'] = ('running', 'complete')
         self.tick()
-        w.recover.assert_called_once_with(self.generation[0], 'live')
+        w.recover.assert_not_called()
+        self.assertEqual(json.loads(self.state.read_text())['status']['live'], 'manual_live_recovery')
 
     def test_preserves_verified_login_history_separately_from_outage_timing(self):
         self.tick()
@@ -276,8 +282,8 @@ class GatewaySessionTests(unittest.TestCase):
             self.tick()
         w.recover.assert_not_called()
 
-    def test_late_ib_key_at_dispatch_defers_shared_restart(self):
-        self.details['live'] = ('absent', 'complete')
+    def test_late_ib_key_at_dispatch_defers_live_restart(self):
+        self.details['live'] = ('running', 'complete')
         self.readings['live'] = 'offline'
         self.tick(5)
         with patch.object(w, 'inspect_sessions', return_value=dict(self.details, paper=('running', 'key'))):
@@ -325,6 +331,17 @@ class GatewaySessionTests(unittest.TestCase):
         self.assertNotIn('last_login', state['login_history']['live'])
         w.recover.assert_not_called()
 
+    def test_live_recovery_waits_if_pending_order_or_no_verified_window(self):
+        self.readings['live'] = 'offline'
+        with patch.object(w, 'unsafe_orders', return_value=True):
+            self.tick(6)
+        w.recover.assert_not_called()
+        self.assertEqual(json.loads(self.state.read_text())['status']['live'], 'blocked_by_orders')
+        self.windows.pop('22')
+        self.tick(6)
+        w.recover.assert_not_called()
+        self.assertEqual(json.loads(self.state.read_text())['status']['live'], 'manual_live_recovery')
+
     def test_peer_dialog_or_unavailable_display_at_dispatch_stops_recovery(self):
         for final_counts in ({'44': 2}, None):
             self.readings['live'] = 'offline'
@@ -361,5 +378,12 @@ class GatewayTargetTests(unittest.TestCase):
             args = run.call_args.args[0]
             self.assertEqual(args[:3], [w.DOCKER, 'exec', 'verified-id'])
             self.assertEqual(args[-1], 'recover')
-            w.recover('verified-id', 'live')
-            self.assertEqual(run.call_args.args[0], [w.DOCKER, 'restart', 'verified-id'])
+            run.reset_mock()
+            for pid in (None, 'none', '22 44', '-1'):
+                self.assertFalse(w.recover('verified-id', 'live', expected_pid=pid))
+            run.assert_not_called()
+            self.assertTrue(w.recover('verified-id', 'live', expected_pid='22'))
+            args = run.call_args.args[0]
+            self.assertEqual(args[:3], [w.DOCKER, 'exec', 'verified-id'])
+            self.assertEqual(args[-3:], ['live-api', 'live', '22'])
+            self.assertEqual(run.call_count, 1)

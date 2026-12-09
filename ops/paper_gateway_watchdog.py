@@ -12,7 +12,7 @@ from ops.docker_watchdog import save, unsafe_orders
 from ops import gateway_session_watchdog as sessions
 
 
-def decision(evidence, state, now):
+def decision(evidence, state, now, paper_last_attempt):
     failures = [x for x in evidence.get('failures', []) if 0 <= now-x[0] <= 600]
     if evidence.get('success', 0) > state.get('last_attempt', 0):
         state['latched'] = False
@@ -24,7 +24,7 @@ def decision(evidence, state, now):
         return 'observing'
     attempts = [x for x in state.get('attempts', []) if now-x < 86400]
     state['attempts'] = attempts
-    if attempts and now-attempts[-1] < 1800:
+    if sessions.cooling_down(paper_last_attempt, now):
         return 'cooldown'
     if len(attempts) >= 2:
         return 'daily_limit'
@@ -49,14 +49,14 @@ def run_once(args, scheduled=False):
         ready = sessions.check(session_path, args.check_only, scheduled=scheduled, history_project=args.project)
         if ready is None:
             return
-        current, last_session_action = ready
+        current, paper_last_attempt = ready
         path = args.state_dir/'state.json'
         try:
             state = json.loads(path.read_text()) if path.exists() else {}
             evidence = json.loads((args.project/'logs/paper-history-health.json').read_text())
             evidence['failures'] = [sample for sample in evidence.get('failures', [])
-                                    if sample[0] > last_session_action]
-            choice = decision(evidence, state, time.time())
+                                    if paper_last_attempt is None or sample[0] > paper_last_attempt]
+            choice = decision(evidence, state, time.time(), paper_last_attempt)
         except (OSError, ValueError, TypeError, KeyError):
             print('No usable history evidence; no restart', flush=True)
             return
@@ -70,9 +70,6 @@ def run_once(args, scheduled=False):
         if choice == 'restart':
             # Persist latch before dispatch. Never retry an unknown restart outcome.
             now = time.time()
-            state.update(latched=True, last_attempt=now)
-            state.setdefault('attempts', []).append(now)
-            save(path, state)
             if sessions.target() != current:
                 choice = 'gateway_changed'
             elif not paper_selected(args.project) or unsafe_orders(args.project):
@@ -80,10 +77,11 @@ def run_once(args, scheduled=False):
             else:
                 # A history restart that ends in an authentication prompt is the same incident.
                 session_state = json.loads(session_path.read_text())
-                session_state['paper']['attempted'] = True
-                session_state['paper_last_attempt'] = now
-                session_state['last_action'] = now
+                sessions.record_attempt(session_state, 'paper', now)
                 save(session_path, session_state)
+                state.update(latched=True, last_attempt=now)
+                state.setdefault('attempts', []).append(now)
+                save(path, state)
                 ok = sessions.recover(current[0], 'paper', history=True)
                 choice = 'paper_restart_requested' if ok else 'restart_unconfirmed'
         if state.get('status') != choice:
