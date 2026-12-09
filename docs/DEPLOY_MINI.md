@@ -122,3 +122,26 @@ The session watchdog reports `gateway_dialog_open` when the same verified
 Gateway JVM has an extra visible Gateway window. It cannot tell what the
 dialog says. Inspect that session before taking action. `waiting_for_login`
 does not establish that a notification was delivered to a phone.
+
+## Historical data recovery
+
+The existing session watchdog checks each Gateway independently on NYSE trading
+dates in New York, including premarket, outside scheduled maintenance. An
+inactive historical data farm (IB message 2107) can be idle while healthy.
+When this warning appears without a connected US history farm, the watchdog
+requests the last 30 regular-session minutes of QQQ from the previous trading
+date. No chart subscription or order is opened. A valid bar clears the incident.
+A rejection, missing entitlement or empty reply does not qualify as a timeout.
+
+Repeated eight-second timeouts on the same authenticated session must span at
+least one minute. The watchdog then verifies the current container, process,
+login and window state again and checks Wheel for unresolved order changes.
+It asks the affected session's IBC wrapper to restart only that Gateway.
+The peer and the shared container stay running. Reauthentication may require
+IB Key. The watchdog records the attempt before dispatch, makes no second
+history restart for this incident, and requires a successful history response
+to rearm. Each session also has a 30-minute restart cooldown.
+
+Use **Deploy only** for this change. The installed watchdog reloads its updated
+files automatically. Its existing `--check-only` mode reports historical probe
+results without requesting a restart.
