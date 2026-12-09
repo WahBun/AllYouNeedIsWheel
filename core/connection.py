@@ -3,6 +3,7 @@ Stock and Options Trading Connection Module for Interactive Brokers
 """
 
 import logging
+from core import portfolio_futures
 from core.order_timing import routed_contract
 from core.execution_evidence import groups as execution_groups
 import asyncio
@@ -106,6 +107,7 @@ class IBConnection:
         self._option_definition_cache = {}
         self._market_ticker_cache = {}
         self._portfolio_stock_ranges = {}
+        self._portfolio_future_routes = {}
         self._market_data_type = None
         
         # Suppress ib_async logs when initializing
@@ -337,7 +339,8 @@ class IBConnection:
         ticker.modelGreeks = None
         if generic_tick_list == OPTION_QUOTE_TICKS:
             ticker.callOpenInterest = ticker.putOpenInterest = math.nan
-        ticker.lastRTHTrade = None
+        if hasattr(ticker, 'lastRTHTrade'):
+            ticker.lastRTHTrade = None
         ticker.time = None
         self._market_ticker_cache[key] = {
             'used_at': time.time(),
@@ -420,6 +423,7 @@ class IBConnection:
                 self._completed_order_read = None
                 self._market_ticker_cache.clear()
                 self._portfolio_stock_ranges.clear()
+                self._portfolio_future_routes.clear()
                 self._market_data_type = None
                 logger.info(f"Successfully connected to IB with client ID {self.client_id}")
                 return True
@@ -452,6 +456,7 @@ class IBConnection:
             self._connected = False
             self._market_ticker_cache.clear()
             self._portfolio_stock_ranges.clear()
+            self._portfolio_future_routes.clear()
             self._market_data_type = None
             logger.info("Disconnected from IB")
     
@@ -1449,17 +1454,23 @@ class IBConnection:
         if not portfolio_items:
             portfolio_items = list(self.ib.positions(account_id) or [])
 
+        held_futures = {item.contract.conId for item in portfolio_items
+                        if getattr(getattr(item, 'contract', None), 'secType', '') == 'FUT'}
+        for cid in self._portfolio_future_routes.keys() - held_futures:
+            del self._portfolio_future_routes[cid]
+
         subscribed_now = False
         item_tickers = []
         for item in portfolio_items:
             contract = getattr(item, 'contract', None)
             sec_type = getattr(contract, 'secType', '') if contract else ''
             ticker = None
-            if contract and sec_type in {'STK', 'OPT', 'FUT'}:
-                key = self._market_ticker_key(contract)
+            quoted = portfolio_futures.quote_contract(self, contract, resolve=True) if sec_type == 'FUT' else contract
+            if quoted and sec_type in {'STK', 'OPT', 'FUT'}:
+                key = self._market_ticker_key(quoted)
                 was_cached = key in self._market_ticker_cache
                 try:
-                    ticker = self.get_market_ticker(contract)
+                    ticker = self.get_market_ticker(quoted)
                     subscribed_now = subscribed_now or not was_cached
                 except Exception as error:
                     logger.warning(
@@ -1508,18 +1519,10 @@ class IBConnection:
                         f"{getattr(contract, 'strike', 0)}_{getattr(contract, 'right', '')}"
                     )
                 elif sec_type == 'FUT':
-                    # IB averageCost is money per contract; futures quotes are
-                    # points. Never subtract those different units directly.
-                    try:
-                        multiplier = float(getattr(contract, 'multiplier', '') or 0)
-                    except (TypeError, ValueError):
-                        multiplier = 0
-                    valid_multiplier = math.isfinite(multiplier) and multiplier > 0
-                    market_value = (quantity * market_price * multiplier
-                        if market_price is not None and valid_multiplier else getattr(item, 'marketValue', None))
-                    unrealized_pnl = ((market_price * multiplier - avg_cost) * quantity
-                        if market_price is not None and valid_multiplier else getattr(item, 'unrealizedPNL', None))
-                    position_key = str(getattr(contract, 'localSymbol', '') or symbol)
+                    market_value, unrealized_pnl = portfolio_futures.valuation(
+                        market_price, quantity, avg_cost, contract,
+                        getattr(item, 'marketValue', None), getattr(item, 'unrealizedPNL', None))
+                    position_key = portfolio_futures.position_key(contract)
                 else:
                     market_value = (
                         quantity * market_price
@@ -1649,6 +1652,8 @@ class IBConnection:
                         position_key = f"{symbol}_{expiry}_{strike}_{right}"
                     else:
                         position_type = position.contract.secType
+                        if position_type == 'FUT':
+                            position_key = portfolio_futures.position_key(position.contract)
                         other_count += 1
                     
                     # Convert position values to USD if needed
