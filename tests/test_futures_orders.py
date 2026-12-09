@@ -17,6 +17,47 @@ class FuturesOrdersTests(unittest.TestCase):
         self.contract=Future('MES','20261218','CME',currency='USD',conId=7,localSymbol='MESZ6',multiplier='5')
     def trade(self,account='DU_TEST',status='Submitted',filled=0):
         return Trade(self.contract,LimitOrder('BUY',1,7790,account=account,orderId=50,permId=123),OrderStatus(status=status,filled=filled,avgFillPrice=7790 if filled else 0))
+    def test_external_futures_exit_uses_confirmed_broker_profit_only_in_history(self):
+        def report(key, pnl, fee_currency='USD', perm=123):
+            stamp = datetime.now(timezone.utc)
+            execution = Execution(execId=key, acctNumber='DU_TEST', permId=perm, side='SLD',
+                                  time=stamp, shares=1, price=5000)
+            fee = Mock(execId=key, commission=.61, currency=fee_currency, _wheel_realized_pnl=pnl)
+            return Fill(self.contract, execution, fee, stamp)
+
+        for callbacks, filled, expected in [
+            ([report('a', -51.22)], 1, -51.22),
+            ([report('a', None)], 1, None),
+            ([report('a', 0)], 1, 0),
+            ([report('a', 15), report('a', 15)], 1, 15),
+            ([report('a', 15), report('a', 17)], 1, None),
+            ([report('a', 18), report('b', -3)], 2, 15),
+            ([report('a', 18), report('b', None)], 2, None),
+            ([report('a', 15)], 2, None),
+            ([report('a', 15, 'EUR')], 1, None),
+            ([report('a', 15, perm=321)], 1, None),
+        ]:
+            with self.subTest(filled=filled, expected=expected, callbacks=len(callbacks)):
+                trade = self.trade(status='Filled', filled=filled)
+                trade.order.action = 'SELL'
+                trade.fills = callbacks
+                self.conn.ib.trades.return_value = [trade]
+                with patch('api.services.futures_orders.completed_trades', return_value=[]):
+                    row, = futures_orders(self.conn, completed=True)
+                self.assertEqual(row.get('intent'), 'CLOSE' if expected is not None else None)
+                if expected is not None:
+                    self.assertEqual(row['realized_pnl'], expected)
+                    self.assertNotIn('net_pnl', row)
+
+        trade = self.trade(status='Submitted', filled=1)
+        trade.fills = [report('b', 8)]
+        trade.fills[0].execution.side = 'BOT'
+        self.conn.ib.trades.return_value = [trade]
+        with patch('api.services.futures_orders.completed_trades', return_value=[]):
+            self.assertEqual(futures_orders(self.conn, completed=True)[0]['intent'], 'CLOSE')
+        active = futures_orders(self.conn, status_snapshot={'trades': [trade]})
+        self.assertNotIn('intent', active[0])
+
     def test_chart_parent_metadata_for_stock_future_and_option_excludes_children(self):
         from ib_async import Option
         for contract in [Stock('TEST', 'SMART', 'USD', conId=7), Future('MES', '20261218', 'CME', currency='USD', conId=7), Option('TEST', '20261016', 10, 'C', 'SMART', currency='USD', conId=7)]:
