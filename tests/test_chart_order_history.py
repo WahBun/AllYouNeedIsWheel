@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from ib_async import Option
+from ib_async import Future, Option
 from api.services.chart_order_history import saved_chart_orders
 
 
@@ -46,6 +46,46 @@ class ChartOrderHistoryTests(unittest.TestCase):
 
     def manual_rows(self, known=()):
         return saved_chart_orders(self.conn, self.path, known, manual_fills_since=0)
+
+    def test_external_future_fills_survive_empty_or_unavailable_completed_history(self):
+        from api.services.futures_orders import CompletedHistoryUnavailable
+        from api.services.options_service import OptionsService
+        self.contract = Future('MES', '20261218', 'CME', conId=7, localSymbol='MESZ6',
+                               currency='USD', multiplier='5')
+        entry = self.manual_fill(key='entry', price=5000, pnl=None)
+        exit_fill = self.manual_fill(key='exit', price=5001, side='SLD', pnl=2.5)
+        exit_fill.execution.permId = 124
+        exit_fill.execution.orderRef = 'external-terminal'
+        wrong_account = self.manual_fill(key='other')
+        wrong_account.execution.acctNumber = 'DU_OTHER'
+        wrong_account.execution.permId = 125
+        self.conn.ib.fills.return_value = [entry, exit_fill, exit_fill, wrong_account]
+        service = OptionsService.__new__(OptionsService)
+        service.config = {'account_id': 'LIVE_TEST'}
+        service.db = Mock(db_path=self.path)
+        service.db.get_pending_orders.return_value = []
+        service._ensure_connection = Mock(return_value=self.conn)
+        with patch('api.services.options_service.futures_orders', side_effect=[
+                [], CompletedHistoryUnavailable(), []]) as completed:
+            for available in (True, False, True):
+                response = service._recent_executed_records()
+                self.assertEqual(response['history_complete'], available)
+                buy, sell = sorted(response['orders'], key=lambda r: r['perm_id'])
+                self.assertEqual((buy['id'], buy['ticker'], buy['option_type']),
+                                 ('ib-fut-123', 'MESZ6', 'FUTURE'))
+                self.assertNotIn('realized_pnl', buy)
+                self.assertEqual((sell['id'], sell['intent'], sell['filled'], sell['realized_pnl']),
+                                 ('ib-fut-124', 'CLOSE', 1, 2.5))
+                self.assertEqual(sell['commission'], 1.25)
+            self.assertEqual(completed.call_count, 3)
+        known = [{'perm_id': 123}, {'perm_id': 124}]
+        self.assertEqual(self.manual_rows(known), [])
+        self.assertEqual(saved_chart_orders(self.conn, self.path, [],
+                         manual_fills_since=entry.execution.time.timestamp() + 1), [])
+        self.assertEqual(self.rows(), [])  # No change to the regular orders feed.
+        self.resolve.assert_not_called()
+        self.conn.ib.reqExecutions.assert_not_called()
+        service.db.update_order_status.assert_not_called()
 
     def test_manual_option_visible_before_chart_visit_on_complete_and_partial_reads(self):
         from api.services.futures_orders import CompletedHistoryUnavailable
