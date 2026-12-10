@@ -16,15 +16,15 @@ SwiftUI 構建，支援 iOS 18 及以上、淺色／深色模式。原生頁面�
 
 項目以日常使用和穩定性維護為主：普通問題先收集歸類，攢一批做最小修復；交易安全或影響正常使用的問題及時處理。保留現有佈局、tick 級行情刷新和已確認的交易互動。這一維護方向不代表所有場景或 Live 交易均已驗收。
 
-**Wheel v1.9.3** · 網頁 **1.9.3** · iPhone 與 Apple Watch **1.9.3 (9)** · 正式分支 **`main`**
+**Wheel v2.0.0** · 網頁 **2.0.0** · iPhone 與 Apple Watch **2.0.0 (10)** · 正式分支 **`main`**
 
 - **Apple Watch。** Holdings 按持倉占比順時針排列圓環，中央顯示 NetLiq。點選扇區或標的可看持倉明細。有 IBKR 股票報告時，還能看到報告均價。Quotes 將 VIX 置於 QQQ、SPY、MES 和 MNQ 上方，底部顯示有報價的各列中最新的取樣時間。
 - **圖表與選擇權。** 圖表可搜尋 VIX 和 VXN，有前一交易日收盤值時顯示當日漲跌幅。網頁版收藏清單支援長按拖曳排序。iPhone 的 Portfolio 和 Trade 在 IB 提供資料時顯示個別合約的未平倉量，例如 `41.6K`。
 - **裝置更新。** iPhone Renew 捷徑一次更新 iPhone App 和內嵌手錶 App 的簽署。兩台裝置都已連線並解鎖時，會自動安裝並逐一核對。[捷徑設定](ios/README.md#pro-shortcut-iphone-renew)
 
-[Wheel v1.9.3 原始碼與最新發布說明](https://github.com/WahBun/AllYouNeedIsWheel/releases/tag/v1.9.3) · [更新步驟](#更新流程)
+[Wheel v2.0.0 原始碼與最新發布說明](https://github.com/WahBun/AllYouNeedIsWheel/releases/tag/v2.0.0) · [更新步驟](#更新流程)
 
-[Mac 桌面終端（私有）](https://github.com/WahBun/Pro-Paper-Terminal/tree/5544d5f92107ea2ddaf76fbecc335117f9a5c895) · `WahBun/Pro-Paper-Terminal` · 固定版本 `5544d5f92107ea2ddaf76fbecc335117f9a5c895`
+[Mac 桌面終端下載（私有）](https://github.com/WahBun/Pro-Paper-Terminal/releases/tag/v2.0.0) · `WahBun/Pro-Paper-Terminal` · 固定版本 `1085f4cd0429ffdf882d94e05337c550b635c909`
 
 推薦分工：**開發 Mac** 負責開發、Xcode 與手機構建；**後端主機** 長期運行 Gateway、Backend 和 API；開發 Mac 與 iPhone 通過 Tailscale 訪問後端主機。部署與重啓由用戶在電腦或手機上選擇執行，手機 App 的 Xcode Run 也由用戶操作。
 

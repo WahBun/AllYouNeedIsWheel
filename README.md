@@ -16,15 +16,15 @@ The **desktop web workspace** brings 1/2/3/4 charts, drawings, indicators, price
 
 Wheel is in everyday use and stability maintenance. Ordinary issues are collected and grouped for small, focused repairs; trading-safety problems and normal-use blockers take priority. Preserve the established layouts, tick-level market-data path and confirmed trading interactions. This direction does not imply acceptance of every scenario or Live trading workflow.
 
-**Wheel v1.9.3** · Web **1.9.3** · iPhone & Apple Watch **1.9.3 (9)** · Branch **`main`**
+**Wheel v2.0.0** · Web **2.0.0** · iPhone & Apple Watch **2.0.0 (10)** · Branch **`main`**
 
 - **Apple Watch.** Holdings shows a clockwise allocation ring with NetLiq in the center. Tap a slice or symbol for position details and the IBKR-reported stock average cost when available. Quotes pins VIX above QQQ, SPY, MES and MNQ. The footer shows the latest sample time among rows with a price.
 - **Charts and options.** Search for VIX or VXN and see the daily change when the previous session’s close is available. Press and hold a favorite on the web to drag it into a new position. On iPhone, Portfolio and Trade show contract open interest in compact form, such as `41.6K`, when IB supplies it.
 - **Device updates.** The iPhone Renew shortcut signs the iPhone app and its embedded Watch app together. When both devices are connected and unlocked, it installs and verifies both packages. [Shortcut setup](ios/README.md#pro-shortcut-iphone-renew)
 
-[Wheel v1.9.3 source and latest release notes](https://github.com/WahBun/AllYouNeedIsWheel/releases/tag/v1.9.3) · [Upgrade steps](#updating)
+[Wheel v2.0.0 source and latest release notes](https://github.com/WahBun/AllYouNeedIsWheel/releases/tag/v2.0.0) · [Upgrade steps](#updating)
 
-[Mac desktop terminal (private)](https://github.com/WahBun/Pro-Paper-Terminal/tree/5544d5f92107ea2ddaf76fbecc335117f9a5c895) · `WahBun/Pro-Paper-Terminal` · Pinned revision `5544d5f92107ea2ddaf76fbecc335117f9a5c895`
+[Mac desktop terminal download (private)](https://github.com/WahBun/Pro-Paper-Terminal/releases/tag/v2.0.0) · `WahBun/Pro-Paper-Terminal` · Pinned revision `1085f4cd0429ffdf882d94e05337c550b635c909`
 
 Recommended roles: the **development Mac** handles development, Xcode and iPhone builds; the **backend host** runs Gateway, Backend and the API continuously. The development Mac and iPhone reach the backend host through Tailscale. The user chooses deployments and restarts from a computer or phone, and performs the iPhone Xcode Run.
 
