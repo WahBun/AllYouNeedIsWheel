@@ -1,9 +1,46 @@
-"""In-place edits of an iPhone chart's identified standalone entry, using IB receipts."""
+"""Identify and reconcile original chart entries using IB receipts."""
 import copy
 from core.order_amendments import broker_messages, broker_tif
 from api.services.chart_order_tif import identity, read, terminal_status, terms
 
 WORKING = ('Submitted', 'PreSubmitted')
+
+
+def read_pending_price(conn, group, request_id):
+    parents = [(key, oid) for key, oid in group.get('ids', {}).items() if key.split('_')[0] == 'entry']
+    if (group.get('pending_edit') == request_id and len(parents) == 1
+            and group.get('perms', {}).get(parents[0][0]) and getattr(conn.ib, 'wrapper', None) is not None):
+        with broker_messages(conn, only_order_id=parents[0][1]) as records:
+            return conn._bounded_order_read(conn.ib.reqOpenOrders, timeout_seconds=3), records
+    return conn._bounded_order_read(conn.ib.reqOpenOrders, timeout_seconds=3), None
+
+
+def confirms_working_parent(conn, account, cid, group, oid, body, snapshot, records):
+    """Read-only recovery of a price drag; unchanged broker terms can also resolve it."""
+    trades = [t for t in snapshot if t.order.orderId == oid and t.order.account == account
+              and t.contract.conId == cid and t.order.orderRef == group.get('ref') == body.get('expected_ref')]
+    expected = [r for r in body.get('expected_snapshot', []) if r.get('order_id') == oid]
+    if len(trades) != 1 or len(expected) != 1:
+        return False
+    trade, previous = trades[0], expected[0]
+    roles = [k for k, v in group.get('ids', {}).items() if v == oid and k.split('_')[0] == 'entry']
+    perm = group.get('perms', {}).get(roles[0]) if len(roles) == 1 else None
+    if (not perm or (trade.order.permId or trade.orderStatus.permId) != perm
+            or trade.order.clientId != conn.ib.client.clientId or trade.orderStatus.status not in WORKING
+            or trade.order.action != ('BUY' if group.get('side') == 1 else 'SELL')
+            or trade.order.whatIf or trade.orderStatus.filled or trade.fills
+            or trade.orderStatus.remaining > 0 and trade.orderStatus.remaining != previous['quantity']):
+        return False
+    row = (oid, trade.contract, trade.order, trade.orderStatus.status)
+    if records is not None:
+        matches = [r for r in records if r[0] == r[2].orderId and not r[2].whatIf and identity(r) == identity(row)]
+        if not matches:
+            return False
+        row = matches[-1]
+    actual = terms(row)
+    return (row[3] in WORKING and actual['quantity'] == previous['quantity']
+            and actual['price'] in (previous['price'], body.get('price', previous['price']))
+            and (not previous.get('tif') or actual['tif'] == previous['tif']))
 
 
 def descriptor(conn, account, cid, group, trade):

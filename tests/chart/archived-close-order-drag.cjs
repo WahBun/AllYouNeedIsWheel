@@ -28,12 +28,14 @@ try:
     else:
         _, trade, _ = case.prepare_order('OPT', 'IWM', 'P', -1, True, True)
     fixture = case.f
+    fixture.conn.ib.wrapper = SimpleNamespace(openOrder=lambda *args: None)
     place = fixture.conn.ib.placeOrder.side_effect
     def acknowledge(contract, order):
         result = place(contract, order)
         result.order.clientId = 71
         if not result.order.permId:
             result.order.permId = 1000 + order.orderId
+        fixture.conn.ib.wrapper.openOrder(order.orderId, contract, result.order, SimpleNamespace(status=result.orderStatus.status))
         return result
     fixture.conn.ib.placeOrder.side_effect = acknowledge
     # The browser retains its display, but the backend has no chart or tick cache.

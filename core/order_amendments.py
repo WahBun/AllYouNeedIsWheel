@@ -15,7 +15,7 @@ def broker_tif(conn, trade):
 
 
 @contextmanager
-def broker_messages(conn):
+def broker_messages(conn, *, only_order_id=None):
     # ib_async's cached Trade does not refresh tif on an existing openOrder.
     # Capture the raw broker message before its wrapper merges into that cache.
     wrapper = getattr(conn.ib, 'wrapper', None)
@@ -30,13 +30,36 @@ def broker_messages(conn):
             if not isinstance(getattr(conn, '_broker_order_tifs', None), dict):
                 conn._broker_order_tifs = {}
             conn._broker_order_tifs[broker_order_key(order_id, contract, order)] = order.tif
-        records.append((order_id, copy.deepcopy(contract), copy.deepcopy(order), state.status))
+        if only_order_id is None or order_id == only_order_id:
+            records.append((order_id, copy.deepcopy(contract), copy.deepcopy(order), state.status))
         return original(order_id, contract, order, state)
     wrapper.openOrder = receive
     try:
         yield records
     finally:
         wrapper.openOrder = original
+
+
+@contextmanager
+def chart_price_receipt(conn, trade, amended, field):
+    """Observe the original order's broker price before the SDK merges it into its cache."""
+    original = trade.order
+    if (field not in ('lmtPrice', 'auxPrice') or not original.permId
+            or not callable(getattr(getattr(conn.ib, 'wrapper', None), 'openOrder', None))):
+        yield None
+        return
+    key = broker_order_key(original.orderId, trade.contract, original)
+    fields = (field, 'totalQuantity', 'tif', 'parentId', 'ocaGroup')
+    wanted = tuple(getattr(amended, k) for k in fields)
+    with broker_messages(conn, only_order_id=original.orderId) as records:
+        def confirmed():
+            for oid, contract, order, status in reversed(records):
+                if oid == order.orderId and not order.whatIf and broker_order_key(oid, contract, order) == key:
+                    return (status in ('PreSubmitted', 'Submitted') and trade.orderStatus.status not in
+                            ('Cancelled', 'ApiCancelled', 'Inactive', 'PendingCancel')
+                            and tuple(getattr(order, k) for k in fields) == wanted)
+            return False
+        yield confirmed
 
 
 def matches(conn, record, local):

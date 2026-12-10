@@ -108,6 +108,7 @@ class JournalEntryTests(unittest.TestCase):
         token = state['original_entry']
         body = dict(action='amend_original_entry', request_id=str(uuid4()), expected_ref=state['order_ref'],
                     expected_snapshot=state['edit_snapshot'], quantity=3, tif='GTC', price=10.25, **token)
+        f.conn.ib.wrapper = SimpleNamespace(openOrder=lambda *args: None)
         def open_orders(request, *args, **kw):
             if request == f.conn.ib.reqOpenOrders:
                 f.conn.ib.wrapper.openOrder(t.order.orderId, t.contract, t.order, t.orderStatus)
