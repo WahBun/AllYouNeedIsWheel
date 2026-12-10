@@ -12,6 +12,8 @@ Web **2.0.0** · iPhone and Apple Watch **2.0.0 (10)** · Mac terminal **2.0.0 (
 
 ## Updating
 
+The Wheel 2.0 Python backend stays on `ib_async` 2.x. A fresh install must not pull in 3.x automatically; its protobuf transport requires a compatible Gateway and a separate backend migration.
+
 - **Mac:** use the private release above. Review its compatibility and signing notes before replacing your existing app.
 - **Web/backend:** deploy only when ready, using the normal backend update and restart workflow. Publishing this tag does not update the running service.
 - **iPhone/Watch:** build and sign from this source to install on your own devices. The 2.0.0 device packages were compiled without signing for release verification; this release does not install them.
