@@ -1,4 +1,4 @@
-"""Confirm an idle US historical-data connection with a completed QQQ trading window."""
+"""Confirm a potentially unhealthy US historical-data connection with a completed QQQ trading window."""
 import asyncio
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -36,9 +36,14 @@ class Farms:
                 self.status[match[1].lower()] = code
 
     def yellow(self):
-        # An idle unrelated region alongside a connected US historical farm is normal.
-        return 2107 in self.status.values() and not any(
-            name.startswith('us') and code == 2106 for name, code in self.status.items())
+        us_codes = [code for name, code in self.status.items() if name.startswith('us')]
+        # No other region's state overrides an explicit US disconnect. Only a
+        # timed-out real US history request can turn this signal into evidence.
+        if 2105 in us_codes:
+            return True
+        # Preserve the idle-farm probe without treating an unrelated disconnect
+        # or a healthy US farm alongside an idle region as an outage.
+        return 2107 in self.status.values() and 2106 not in us_codes
 
 
 async def sample(ib, farms, end, latched=False):

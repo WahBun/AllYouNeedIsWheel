@@ -58,6 +58,30 @@ class Samples(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await h.sample(ib,farms,end),'bars')
 
 
+    async def test_us_disconnect_requires_a_read_failure_and_stops_on_reconnect(self):
+        ib, farms = Mock(), h.Farms()
+        ib.client.isReady.return_value = True
+        end = datetime(2026, 12, 10, 21, tzinfo=timezone.utc)
+        ib.reqHistoricalDataAsync = AsyncMock(side_effect=asyncio.TimeoutError())
+        farms.notice(-1, 2106, 'HMDS data farm connection is OK:apachmds')
+        farms.notice(-1, 2105, 'HMDS data farm connection is broken:euhmds')
+        self.assertEqual(await h.sample(ib, farms, end), 'no_warning')
+        ib.reqHistoricalDataAsync.assert_not_called()
+        farms.notice(-1, 2105, 'HMDS data farm connection is broken:ushmds')
+        self.assertEqual(await h.sample(ib, farms, end), 'stalled')
+        ib.reqHistoricalDataAsync = AsyncMock(return_value=[
+            SimpleNamespace(date=end-timedelta(minutes=1), close=634)
+        ])
+        self.assertEqual(await h.sample(ib, farms, end), 'bars')
+
+        async def reconnect_during_request(*args, **kwargs):
+            farms.notice(-1, 2106, 'HMDS data farm connection is OK:ushmds')
+            raise asyncio.TimeoutError()
+
+        ib.reqHistoricalDataAsync = reconnect_during_request
+        self.assertEqual(await h.sample(ib, farms, end), 'unknown')
+        self.assertEqual(await h.sample(ib, farms, end), 'no_warning')
+
     async def test_timeout_with_broker_error_does_not_count(self):
         for req, code in ((-1, 1100), (3, 162), (-1, 10197)):
             with self.subTest(code=code):
