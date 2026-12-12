@@ -128,8 +128,8 @@ does not establish that a notification was delivered to a phone.
 The existing session watchdog checks each Gateway independently on NYSE trading
 dates in New York, including premarket, outside scheduled maintenance. An
 inactive historical data farm (IB message 2107) can be idle while healthy.
-When this warning appears without a connected US history farm, the watchdog
-requests the last 30 regular-session minutes of QQQ from the previous trading
+When this warning appears without a connected US history farm, or IB explicitly
+reports a US historical farm disconnect (2105), the watchdog requests the last 30 regular-session minutes of QQQ from the previous trading
 date. No chart subscription or order is opened. A valid bar clears the incident.
 A rejection, missing entitlement or empty reply does not qualify as a timeout.
 
@@ -141,7 +141,7 @@ The peer and the shared container stay running. Reauthentication may require
 IB Key. The watchdog records the attempt before dispatch, makes no second
 history restart for this incident, and requires a successful history response
 to rearm. Both history rules read the same per-session restart time in `sessions.json`.
-Even after a successful probe, the passive Paper history rule and the inactive-farm
+Even after a successful probe, the passive Paper history rule and the active historical-data probe
 rule must both wait 30 minutes after the last Paper attempt. A Live attempt does
 not start or extend the Paper cooldown.
 

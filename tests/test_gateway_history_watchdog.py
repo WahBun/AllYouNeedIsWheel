@@ -10,6 +10,9 @@ from ops import gateway_history_watchdog as h
 from ops import gateway_session_watchdog as s
 
 
+REAL_TRADING_WINDOW = h.trading_window
+
+
 class HistoryTests(unittest.TestCase):
     def test_trading_dates_include_premarket_and_skip_holidays_and_weekends(self):
         sample = lambda t: h.trading_window(datetime.fromisoformat(t).timestamp())
@@ -145,6 +148,24 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(before,self.path.read_bytes())
         self.out['live']='bars'
         self.tick()
+        self.dispatch.assert_not_called()
+
+    def test_historical_restart_is_skipped_on_weekends_and_during_maintenance(self):
+        with patch.object(s.history, 'trading_window', wraps=REAL_TRADING_WINDOW), \
+                patch.object(s, 'maintenance', return_value=None):
+            self.clock = datetime(2026, 12, 12, 15, tzinfo=timezone.utc).timestamp()
+            for _ in range(10):
+                self.tick()
+            self.dispatch.assert_not_called()
+            self.assertTrue(all(not call.args for call in s.probes.call_args_list))
+
+        self.path.unlink(missing_ok=True)
+        self.clock = datetime(2026, 12, 14, 15, tzinfo=timezone.utc).timestamp()
+        for _ in range(3):
+            self.tick()
+        with patch.object(s, 'maintenance', return_value='weekly'):
+            for _ in range(10):
+                self.tick()
         self.dispatch.assert_not_called()
 
     def test_restarts_blocked_by_ambiguous_order_or_auth(self):
