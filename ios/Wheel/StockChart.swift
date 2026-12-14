@@ -24,9 +24,10 @@ struct ChartPacketDelivery {
         let revision = packet["history_revision"] as? Int ?? 0
         if let next = packet["sequence"] as? Int {
             let key = "\(packet["account_epoch"] ?? "")-\(packet["stream_id"] ?? "")-\(packet["con_id"] ?? "")-\(packet["generation"] ?? "")-\(packet["interval"] ?? "")-\(packet["session"] ?? "")"
-            if next == sequence && key == streamKey && revision == historyRevision { return [:] }
-            if key == streamKey && next == sequence + 1 && revision == historyRevision && packet["mode"] as? String == "delta" {
-                result["bars"] = packet["changed_bars"] ?? []
+            if key == streamKey && (next < sequence || (next == sequence && revision <= historyRevision)) { return [:] }
+            if key == streamKey && next == sequence + 1 && revision == historyRevision,
+               packet["mode"] as? String == "delta", let changed = packet["changed_bars"] as? [[String: Any]] {
+                result["bars"] = changed
             } else { result["mode"] = "snapshot" }
             sequence = next; streamKey = key; historyRevision = revision
             result.removeValue(forKey: "changed_bars")
@@ -57,7 +58,7 @@ struct ChartPacketDelivery {
         if packets.count >= 12 && packets[key] == nil, let oldest = packets.min(by: { $0.value.0 < $1.value.0 }) { packets.removeValue(forKey: oldest.key) }
         // Keep the known bar deadline and clock anchor, never quote eligibility or stream state.
         var history = packet
-        for field in ["bid", "ask", "quote_time", "quote_expires_at", "sequence", "mode", "changed_bars", "stream_id"] { history.removeValue(forKey: field) }
+        for field in ["bid", "ask", "quote_time", "quote_expires_at", "display_last", "last_tick", "received_at", "covered_call_capacity", "sequence", "mode", "changed_bars", "stream_id"] { history.removeValue(forKey: field) }
         history["chart_received_at"] = packet["chart_received_at"] ?? Date().timeIntervalSince1970
         history["status"] = "waiting"
         history["bars"] = Array(bars.suffix(2500))
@@ -331,18 +332,31 @@ enum ChartHoldingOverlay {
                 caption = "\(size) \(strikeText)\(option)@\(fill)"
 
             } else {
-                // Fill prices are already in quoted units and exclude commission.
-                if holding.security_type == "STK", let report = holding.reported_cost,
-                   report.quantity.isFinite, abs(report.quantity - holding.position) < 0.000001 {
-                    price = report.average
-                } else { price = holding.security_type == "OPT" ? holding.optionAveragePrice : holding.entry_fill_price }
-                caption = "\(size) · " + (holding.optionAverageUsesBrokerCost ? (chinese ? "IB均价*" : "IB Avg*") : (chinese ? "成交均价" : "Avg"))
+                // A confirmed fill is already in chart units. Broker cost is
+                // per share for equities and per contract for derivatives.
+                var brokerCost = false
+                if holding.security_type == "STK" {
+                    if let report = holding.reported_cost, report.quantity.isFinite,
+                       abs(report.quantity - holding.position) < 0.000001, report.average.isFinite, report.average > 0 {
+                        price = report.average
+                    } else if let fill = holding.entry_fill_price, fill.isFinite, fill > 0 {
+                        price = fill
+                    } else if holding.reported_cost == nil, let cost = holding.avg_cost, cost.isFinite, cost > 0 {
+                        price = cost
+                        brokerCost = true
+                    }
+                } else {
+                    price = holding.optionAveragePrice
+                    brokerCost = holding.optionAverageUsesBrokerCost
+                }
+                caption = "\(size) · " + (brokerCost ? (chinese ? "IB均价*" : "IB Avg*") : (chinese ? "成交均价" : "Avg"))
             }
             if let value = price, !value.isFinite || value <= 0 { price = nil }
             if strike && price == nil { return nil }
             if price == nil { caption += " —" }
             return ["id": "\(strike ? "strike" : "holding")-\(id)", "price": price as Any? ?? NSNull(), "title": caption,
                     "kind": strike ? "strike" : "holding", "side": holding.position > 0 ? 1 : -1,
+                    "holding_contract": id, "holding_quantity": holding.position,
                     "pnl": holding.unrealized_pnl.flatMap { $0.isFinite ? $0 : nil } as Any? ?? NSNull(),
                     "basis": holding.avg_cost.flatMap { cost -> Double? in
                         let basis = abs(cost * holding.position)
@@ -423,6 +437,9 @@ struct StockChartView: View {
     private func selectOrderGroup(_ id: String) {
         guard !paperBusy, !store.trading.busy else { return }
         readyPriceRequest = nil
+        joinReview = nil
+        draftSize = PhoneOrderQuantity()
+        previewTIF = "DAY"; entryType = "LMT"
         selectedOrderGroup = id; paperState = [:]; paperReceived = nil
         entry = "0"; beApplied = false; paperMessage = nil
         showAdjustment = false; showPositionProtection = false; showQuantityEditor = false
@@ -497,6 +514,24 @@ struct StockChartView: View {
     @State private var positionProtectionState: [String: Any] = [:]
     @State private var positionProtectionCID: Int?
     @AppStorage("chartProtectionOptionsV14") private var protectionOptions = "{}"
+    private func migrateProtectionDefaults() {
+        guard var options = try? JSONDecoder().decode([String: String].self, from: Data(protectionOptions.utf8)) else { return }
+        let original = options
+        var migrated: [String] = []
+        for type in ["STK", "OPT", "FUT"] {
+            if PhoneOrderTemplate.migrate(type, tp: distanceBinding(type, tp: true).wrappedValue,
+                                          sl: distanceBinding(type, tp: false).wrappedValue, options: &options) {
+                migrated.append(type)
+            }
+        }
+        guard original != options, let data = try? JSONEncoder().encode(options) else { return }
+        protectionOptions = String(decoding: data, as: UTF8.self)
+        for type in migrated {
+            distanceBinding(type, tp: true).wrappedValue = PhoneOrderTemplate.amount
+            distanceBinding(type, tp: false).wrappedValue = PhoneOrderTemplate.amount
+        }
+        if !migrated.isEmpty { templateRevision += 1 }
+    }
     private func protectionOption(_ type: String, _ key: String) -> String? {
         let fallback: String? = ["STK", "OPT"].contains(type) && ["tp", "sl"].contains(key) ? "off" : nil
         guard let data = protectionOptions.data(using: .utf8), let values = try? JSONDecoder().decode([String: String].self, from: data) else { return fallback }
@@ -526,7 +561,7 @@ struct StockChartView: View {
         let key = tp ? "mode" : "slMode"
         return Binding(get: { protectionOption(type, key) ?? "distance" }, set: { value in
             saveProtectionOption(type, key, value)
-            distanceBinding(type, tp: tp).wrappedValue = value == "profit" ? "300" : value == "percent" ? (tp ? "75" : "10") : value == "price" ? String(max(validEntry, 0.01)) : (type == "FUT" ? (tp ? "2" : "1") : (tp ? "0.2" : "0.1"))
+            distanceBinding(type, tp: tp).wrappedValue = value == "profit" ? PhoneOrderTemplate.amount : value == "percent" ? (tp ? "75" : "10") : value == "price" ? String(max(validEntry, 0.01)) : (type == "FUT" ? (tp ? "2" : "1") : (tp ? "0.2" : "0.1"))
             templateRevision += 1
         })
     }
@@ -543,19 +578,21 @@ struct StockChartView: View {
         paperState = state
         if let original = state["original_entry"] as? [String: Any], let terms = original["expected"] as? [String: Any],
            let tif = terms["tif"] as? String { paperState["tif"] = tif }
-        if liveInitialScope { quantity = "1"; entryType = "LMT" }
+        if liveInitialScope { entryType = "LMT" }
         paperReceived = .now
         if let message = paperMessage, !message.contains("Confirming order outcome"),
            message.contains("IB requests are busy") || message.contains("Request expired before execution") { paperMessage = nil }
         if state["active"] as? Bool == true {
-            if let size = state["position"] as? Double, size != 0 { quantity = String(Int(abs(size))) }
             if let type = state["entry_type"] as? String { entryType = type }
             if let tif = paperState["tif"] as? String { previewTIF = tif }
         }
         if state["active"] as? Bool == true, let price = state["entry"] as? Double, price > 0 { entryReference = .broker(price) }
         if let completion = ChartOrderCompletion.key(state) {
             let identity = "\(store.address)-\(chartID ?? 0)-\(completion)"
-            if completedPaperOrders.insert(identity).inserted { entry = "0"; beApplied = false }
+            if completedPaperOrders.insert(identity).inserted {
+                entry = "0"; beApplied = false; draftSize = PhoneOrderQuantity()
+                previewTIF = "DAY"; entryType = "LMT"; joinReview = nil
+            }
         }
     }
     private func confirmPositionReview(_ review: PositionReview) {
@@ -661,6 +698,22 @@ struct StockChartView: View {
             if editingExistingOrder { beginOrderEdit() } else { quantityDraft = quantity; editPrice = entry; editTIF = editAllowedTIFs.contains(previewTIF) ? previewTIF : "DAY"; confirmRemoveProtection = false }
             showQuantityEditor = true; return
         }
+        if body["action"] as? String == "submit", body["source"] as? String == "join" {
+            guard let revision = body["join_revision"] as? Int, revision == joinRevision,
+                  joinSubmissionGate.accept(revision) else { return }
+            let review = joinReview
+            joinReview = nil
+            // Release WebKit's submit latch even if the reviewed quote expired.
+            submitRevision += 1
+            let quote = chartType == "OPT" ? joinMidPrice : joinPrice(joinSide == 1 ? "bid" : "ask")
+            guard let review, let joinIssuedAt, (0..<3).contains(Date().timeIntervalSince(joinIssuedAt)),
+                  review == currentJoinReview(side: joinSide, price: validEntry),
+                  review.matches(body, conID: chartID, quote: quote),
+                  entryType == "LMT", chartType != "OPT" || previewSide == joinSide else {
+                paperMessage = chartType == "OPT" ? "Quote or direction changed. Review and click Join Mid again." : "Quote or order changed. Review Join again."
+                return
+            }
+        }
         guard !paperBusy, paperEnabled, let cid = chartID else { return }
         if let source = body["con_id"] as? Int, source != cid { return }
         if body["action"] as? String == "submit" {
@@ -670,20 +723,6 @@ struct StockChartView: View {
             } else if body["tp"] == nil && body["sl"] == nil {
                 paperMessage = "Enable TP or SL for Bracket"
                 return
-            }
-            if body["source"] as? String == "join" {
-                guard let revision = body["join_revision"] as? Int, revision == joinRevision, joinSubmissionGate.accept(revision) else { return }
-                if chartType == "OPT" {
-                    guard let price = joinMidPrice, body["side"] as? Int == previewSide,
-                          body["entry"] as? Double == price, body["quantity"] as? Double == validQuantity,
-                          body["entry_type"] as? String == "LMT" else { paperMessage = "Quote or direction changed. Review and click Join Mid again."; return }
-                } else {
-                    guard joinSide == 1 || joinSide == -1, body["side"] as? Int == joinSide,
-                          let reviewed = body["entry"] as? Double, reviewed == joinPrice(joinSide == 1 ? "bid" : "ask"),
-                          body["quantity"] as? Double == validQuantity, body["entry_type"] as? String == "LMT" else {
-                        paperMessage = "Quote or order changed. Review Join again."; return
-                    }
-                }
             }
             if let type = body["entry_type"] as? String, ["LMT", "STP"].contains(type) { entryType = type }
             if let price = body["entry"] as? Double { entry = String(price) }
@@ -725,6 +764,7 @@ struct StockChartView: View {
         let requestGroup = selectedOrderGroup
         let requestEpoch = store.trading.accountEpoch
         let requestBase = store.address
+        let requestTIF = previewTIF
         pendingActionLabel = body["cancel"] as? Bool == true ? "Canceling order…" : body["action"] as? String == "submit" ? "Submitting order…" : body["action"] as? String == "close" ? "Closing position…" : "Updating order…"
         paperMessage = nil
         paperBusy = true
@@ -733,8 +773,8 @@ struct StockChartView: View {
             do {
                 var request = body
                 if body["action"] as? String == "submit" {
-                    request["tif"] = previewTIF
-                    if previewTIF == "OVERNIGHT" {
+                    request["tif"] = requestTIF
+                    if requestTIF == "OVERNIGHT" {
                         guard TradeRules.chartTIFs(securityType: chartType, currency: packet["currency"] as? String ?? "", side: body["side"] as? Int ?? 0, entryType: body["entry_type"] as? String ?? "").contains("OVERNIGHT") else { paperMessage = "OVT requires a USD stock limit entry"; return }
                         request["mode"] = "overnight_entry"; request.removeValue(forKey: "tp"); request.removeValue(forKey: "sl")
                     }
@@ -798,7 +838,15 @@ struct StockChartView: View {
         switch value { case 1440: return "D"; case 10080: return "W"; case 43200: return "M"; default: return value < 60 ? "\(value)m" : "\(value / 60)h" }
     }
     @AppStorage("stockChartSession") private var session = "rth"
-    @State private var quantity = "1"
+    @State private var draftSize = PhoneOrderQuantity()
+    private var quantityScope: String { "\(store.address)|\(store.trading.accountEpoch ?? "")|\(chartID ?? 0)|\(selectedOrderGroup)" }
+    private var quantity: String {
+        get {
+            draftSize.text(scope: quantityScope, type: chartType, state: paperState, packet: packet,
+                           conID: chartID, epoch: store.trading.accountEpoch, isCurrent: received != nil)
+        }
+        nonmutating set { draftSize.edit(newValue, for: quantityScope) }
+    }
     @State private var entryReference = ChartEntryReference.draft("0")
     private var entry: String {
         get { entryReference.text(brokerActive: paperActive) }
@@ -807,6 +855,8 @@ struct StockChartView: View {
     @State private var entryType = "LMT"
     @State private var joinSide = 0
     @State private var joinRevision = 0
+    @State private var joinReview: PhoneJoinReview?
+    @State private var joinIssuedAt: Date?
     @State private var showInfo = false
     private struct PositionReview: Identifiable {
         enum Kind { case close, breakEven, cancelEntry }
@@ -1496,9 +1546,18 @@ struct StockChartView: View {
     @State private var visible = false
     @State private var received: Date?
     @State private var loadedChartKey = ""
-    private var cacheKey: String { "\(store.address)-\(chartID ?? 0)-\(interval)-\(session)" }
+    private var cacheKey: String { "\(store.address)-\(store.trading.accountEpoch ?? "")-\(chartID ?? 0)-\(interval)-\(session)" }
     private var context: String { "\(store.demo)-\(store.address)-\(store.trading.accountEpoch ?? "")-\(chartID ?? 0)-\(interval)-\(session)-\(phase == .active)-\(visible)" }
     private var validEntry: Double { Double(entry).flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0 }
+    private var chartEntry: Double {
+        if paperActive, let position = paperState["position"] as? Double, position != 0 {
+            // Do not reuse an earlier ticket's entry if the active position
+            // has no price. Its exact portfolio row can still show a cost line.
+            guard let price = paperState["entry"] as? Double, price.isFinite, price > 0 else { return 0 }
+            return price
+        }
+        return validEntry
+    }
     private var validQuantity: Double { Double(quantity).flatMap { $0.isFinite && $0 > 0 && (paperActive || $0 <= Double(quantityLimit)) && $0.rounded(.towardZero) == $0 ? $0 : nil } ?? 0 }
     private var joinMidContext: String { "\(context)-\(store.trading.accountEpoch ?? "")-\(selectedOrderGroup)" }
     private var midDirectionSelected: Bool { [-1, 1].contains(previewSide) && midDirectionContext == joinMidContext }
@@ -1506,9 +1565,21 @@ struct StockChartView: View {
         guard visible, phase == .active, midDirectionSelected else { return nil }
         return TradeRules.optionJoinMid(packet: packet, conID: chartID ?? 0, epoch: store.trading.accountEpoch, received: received)
     }
+    private func currentJoinReview(side: Int, price: Double) -> PhoneJoinReview {
+        PhoneJoinReview(context: context, group: selectedOrderGroup, generation: packet["generation"] as? String,
+                        stream: packet["stream_id"] as? String, side: side, price: price, quantity: validQuantity,
+                        tif: previewTIF, protection: protectionOptions, tp: tpDistance, sl: slDistance, initialScope: liveInitialScope)
+    }
+    private func prepareJoin(side: Int, price: Double) {
+        guard !tradingLocked, paperEnabled, !paperBusy, !paperActive, validQuantity > 0 else { return }
+        entryType = "LMT"; entry = String(price)
+        joinIssuedAt = .now
+        joinReview = currentJoinReview(side: side, price: price)
+        joinSide = side; joinRevision += 1
+    }
     private func joinMid() {
-        guard !tradingLocked, paperEnabled, !paperBusy, !paperActive, validQuantity > 0, let price = joinMidPrice else { return }
-        entryType = "LMT"; entry = String(price); joinSide = previewSide; joinRevision += 1
+        guard let price = joinMidPrice else { return }
+        prepareJoin(side: previewSide, price: price)
     }
     private func joinPrice(_ side: String) -> Double? {
         guard visible, phase == .active else { return nil }
@@ -1516,13 +1587,13 @@ struct StockChartView: View {
     }
     private func join(_ side: String) {
         guard let price = joinPrice(side) else { return }
-        entryType = "LMT"; entry = String(price)
-        joinSide = side == "bid" ? 1 : -1; joinRevision += 1
+        prepareJoin(side: side == "bid" ? 1 : -1, price: price)
     }
     private func loadEarlierHistory() async {
         guard visible, phase == .active, !store.demo, let cid = chartID, let expectedEpoch = store.trading.accountEpoch, !expectedEpoch.isEmpty,
               interval >= 1440 || (interval == 480 && session == "rth") else { return }
         let expectedContext = context, expectedKey = cacheKey
+        let scope = PhoneChartScope(conID: cid, interval: interval, session: session, epoch: expectedEpoch)
         var readyAt: Date?
         while !Task.isCancelled {
             guard context == expectedContext, store.trading.accountEpoch == expectedEpoch else { return }
@@ -1540,7 +1611,7 @@ struct StockChartView: View {
                         query: [URLQueryItem(name: "interval", value: String(interval)), URLQueryItem(name: "session", value: session), URLQueryItem(name: "defer_history", value: "1"), URLQueryItem(name: "expand_history", value: "1")])
                     try Task.checkCancellation()
                     guard context == expectedContext, store.trading.accountEpoch == expectedEpoch, result["con_id"] as? Int == cid, result["account_epoch"] as? String == expectedEpoch else { return }
-                    if let server = result["server_time"] as? Double, server >= (packet["server_time"] as? Double ?? 0) {
+                    if scope.accepts(result, after: packet) {
                         packet = retainingHistory(result); received = .now; packet["chart_received_at"] = Date().timeIntervalSince1970
                         RecentStockCharts.save(packet, key: expectedKey)
                     }
@@ -1613,7 +1684,7 @@ struct StockChartView: View {
                         .frame(width: 36, height: 44)
                 }.buttonStyle(.plain).accessibilityLabel(fullScreen ? "Exit full screen" : "Full screen")
             }
-            StockChartWeb(backendAddress: store.address, executions: executionCID == chartID ? accountExecutions : [], holdings: ChartHoldingOverlay.rows(positions: store.portfolio?.positions ?? [], conID: chartID, symbol: selectedContract["symbol"] as? String ?? position.symbol, type: chartType, chinese: locale.language.languageCode?.identifier == "zh"), display: chartDisplay, drawingKey: "\(store.address)-\(chartID ?? 0)", packet: packet, entry: validEntry, quantity: validQuantity, dark: colors == .dark, entryType: entryType, joinSide: joinSide, joinRevision: joinRevision, previewSide: previewSide, previewRevision: previewRevision, beRevision: beRevision, tpDistance: Double(tpDistance) ?? 0, slDistance: Double(slDistance) ?? 0, tpEnabled: paperState["live_initial_scope"] as? Bool != true && bracketEnabled(chartType) && protectionOption(chartType, "tp") != "off", slEnabled: paperState["live_initial_scope"] as? Bool != true && bracketEnabled(chartType) && protectionOption(chartType, "sl") != "off", tpMode: protectionOption(chartType, "mode") ?? "distance", slMode: protectionOption(chartType, "slMode") ?? "distance", templateRevision: templateRevision, onBE: { beApplied = $0 }, onEntry: { entryReference.updateFromChart($0) }, paperState: paperState.merging(["recover_price_entry": canRecoverPriceEntry, "ready_price_request": paperEnabled && !paperBusy && readyPriceRequest?.group == (paperState["group_id"] as? String) ? readyPriceRequest?.id ?? "" : "", "enabled": paperEnabled, "busy": paperBusy, "chart_only": false, "webEntryDrag": true, "web_account_epoch": store.trading.accountEpoch ?? "", "adjustment_quantity": adjustmentQuantity, "quantity_limit": quantityLimit, "submit_revision": submitRevision, "preview_tif": previewTIF]) { _, new in new }, conID: chartID ?? 0, onPaper: paperAction, onHistory: requestHistory)
+            StockChartWeb(backendAddress: store.address, executions: executionCID == chartID ? accountExecutions : [], holdings: ChartHoldingOverlay.rows(positions: store.portfolio?.positions ?? [], conID: chartID, symbol: selectedContract["symbol"] as? String ?? position.symbol, type: chartType, chinese: locale.language.languageCode?.identifier == "zh"), display: chartDisplay, drawingKey: "\(store.address)-\(chartID ?? 0)", packet: packet, entry: chartEntry, quantity: validQuantity, dark: colors == .dark, entryType: entryType, joinSide: joinReview == nil ? 0 : joinSide, joinRevision: joinRevision, previewSide: previewSide, previewRevision: previewRevision, beRevision: beRevision, tpDistance: Double(tpDistance) ?? 0, slDistance: Double(slDistance) ?? 0, tpEnabled: paperState["live_initial_scope"] as? Bool != true && bracketEnabled(chartType) && protectionOption(chartType, "tp") != "off", slEnabled: paperState["live_initial_scope"] as? Bool != true && bracketEnabled(chartType) && protectionOption(chartType, "sl") != "off", tpMode: protectionOption(chartType, "mode") ?? "distance", slMode: protectionOption(chartType, "slMode") ?? "distance", templateRevision: templateRevision, onBE: { beApplied = $0 }, onEntry: { entryReference.updateFromChart($0) }, paperState: paperState.merging(["recover_price_entry": canRecoverPriceEntry, "ready_price_request": paperEnabled && !paperBusy && readyPriceRequest?.group == (paperState["group_id"] as? String) ? readyPriceRequest?.id ?? "" : "", "enabled": paperEnabled, "busy": paperBusy, "chart_only": false, "webEntryDrag": true, "web_account_epoch": store.trading.accountEpoch ?? "", "adjustment_quantity": adjustmentQuantity, "quantity_limit": quantityLimit, "submit_revision": submitRevision, "preview_tif": previewTIF]) { _, new in new }, conID: chartID ?? 0, onPaper: paperAction, onHistory: requestHistory)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             ZStack {
                 ChartStatusControl(text: chartStatusText, highlighted: paperEnabled, hasNotice: !chartNotices.isEmpty || (quoteStatusCID == chartID && !quoteStatusMessage.isEmpty)) {
@@ -1683,7 +1754,7 @@ struct StockChartView: View {
             }
             if !fullScreen && !tradingPanelCollapsed {
             HStack(spacing: 8) {
-                TextField(chartType == "STK" ? "Shares" : "Contracts", text: $quantity).keyboardType(chartType == "STK" ? .decimalPad : .numberPad)
+                TextField(chartType == "STK" ? "Shares" : "Contracts", text: Binding(get: { quantity }, set: { quantity = $0 })).keyboardType(chartType == "STK" ? .decimalPad : .numberPad)
                     .multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 48).disabled(liveInitialScope || paperActive)
                 Stepper(chartType == "STK" ? "Shares" : "Contracts", value: Binding(get: { max(1, Int(validQuantity)) }, set: { quantity = String($0) }), in: 1...quantityLimit).labelsHidden().disabled(liveInitialScope || paperActive)
                 Spacer(minLength: 0)
@@ -1719,8 +1790,8 @@ struct StockChartView: View {
                             .accessibilityHint(midDirectionSelected ? "Submit selected direction at midpoint" : "Choose Buy or Sell first")
                     } else {
                     HStack(spacing: 8) {
-                        Button { join("bid") } label: { Text("Join Bid").frame(maxWidth: .infinity, minHeight: 30) }.tint(.green).disabled(joinPrice("bid") == nil || paperBusy || paperActive)
-                        Button { join("ask") } label: { Text("Join Ask").frame(maxWidth: .infinity, minHeight: 30) }.tint(Color(red: 239.0 / 255, green: 144.0 / 255, blue: 144.0 / 255)).disabled(joinPrice("ask") == nil || paperBusy || paperActive)
+                        Button { join("bid") } label: { Text("Join Bid").frame(maxWidth: .infinity, minHeight: 30) }.tint(.green).disabled(joinPrice("bid") == nil || !paperEnabled || paperBusy || paperActive)
+                        Button { join("ask") } label: { Text("Join Ask").frame(maxWidth: .infinity, minHeight: 30) }.tint(Color(red: 239.0 / 255, green: 144.0 / 255, blue: 144.0 / 255)).disabled(joinPrice("ask") == nil || !paperEnabled || paperBusy || paperActive)
                     }
                     }
                     }
@@ -1965,7 +2036,7 @@ struct StockChartView: View {
                         Toggle("Enable SL", isOn: protectionToggle(templateType, "sl"))
                         if protectionToggle(templateType, "sl").wrappedValue {
                             Picker("SL input", selection: protectionMode(templateType, tp: false)) {
-                                Text("Distance").tag("distance"); Text("Target price").tag("price"); Text("Profit").tag("profit"); Text("Loss %").tag("percent")
+                                Text("Distance").tag("distance"); Text("Target price").tag("price"); Text("Loss").tag("profit"); Text("Loss %").tag("percent")
                             }
                             distanceRow("SL", value: distanceBinding(templateType, tp: false))
                         }
@@ -2013,6 +2084,7 @@ struct StockChartView: View {
             }.presentationDetents([.medium, .large])
         }
         .onAppear {
+            migrateProtectionDefaults()
             if !volatilityMobileDefaultApplied {
                 var settings = volatilitySettings
                 settings.distance = false
@@ -2186,6 +2258,7 @@ struct StockChartView: View {
         .task(id: "earlier-history-" + context + (store.trading.accountEpoch ?? "")) { await loadEarlierHistory() }
         .task(id: "history-page-" + historyContext + String(historyRequestRevision)) { await loadHistoryPage() }
         .task(id: context) {
+            joinReview = nil
             // Scene transitions cancel transport, not the chart or its viewport.
             // A fresh stream must validate quotes again before Join is enabled.
             received = nil
@@ -2199,7 +2272,8 @@ struct StockChartView: View {
             guard let conID = chartID, conID > 0 else { return }
             let requestContext = context
             let requestCacheKey = cacheKey
-            if packet.isEmpty, let cached = RecentStockCharts.load(requestCacheKey) {
+            let scope = PhoneChartScope(conID: conID, interval: interval, session: session, epoch: store.trading.accountEpoch)
+            if packet.isEmpty, let cached = RecentStockCharts.load(requestCacheKey), scope.matches(cached.1) {
                 packet = cached.1
                 packet["bid"] = NSNull(); packet["ask"] = NSNull()
                 // Legacy caches lack a local clock anchor; never restart an old timer.
@@ -2217,7 +2291,7 @@ struct StockChartView: View {
                     if snapshotLoaded && Date() >= nextStreamAttempt && interval < 1440 && !(interval == 480 && session == "rth") {
                         do {
                             try await store.trading.chartStream(base: store.address, conID: conID, interval: interval, marketSession: session) { result in
-                                guard !Task.isCancelled, context == requestContext, result["con_id"] as? Int == conID else { return }
+                                guard !Task.isCancelled, context == requestContext, scope.accepts(result, after: packet) else { return }
                                 packet = retainingHistory(result); received = .now; packet["chart_received_at"] = Date().timeIntervalSince1970; failures = 0
                                 RecentStockCharts.save(packet, key: requestCacheKey)
                                 notice = result["message"] as? String ?? (chartType == "IND" ? result["data_notice"] as? String : nil) ?? (chartType == "OPT" ? (result["data_notice"] as? String ?? "Historical option bars · waiting for updates") : (result["status"] as? String == "live" ? "IB Last ticks · live push" : "Historical bars · waiting for IB Last ticks"))
@@ -2239,12 +2313,13 @@ struct StockChartView: View {
                         try await Task.sleep(for: .seconds(0.5))
                         continue
                     }
-                    guard result["con_id"] as? Int == conID, result["bars"] is [[String: Any]] else { throw AppError.message("Invalid chart response") }
+                    guard scope.matches(result), result["bars"] is [[String: Any]] else { throw AppError.message("Invalid chart response") }
                     if (result["bars"] as? [[String: Any]])?.isEmpty == true,
                        (packet["bars"] as? [[String: Any]])?.isEmpty == false {
                         throw AppError.message("Historical stock bars unavailable; retry shortly")
                     }
                     snapshotLoaded = true
+                    guard scope.accepts(result, after: packet) else { throw AppError.message("Chart stream resynchronizing") }
                     packet = retainingHistory(result); received = .now; packet["chart_received_at"] = Date().timeIntervalSince1970; failures = 0
                     RecentStockCharts.save(packet, key: requestCacheKey)
                     notice = result["message"] as? String ?? (chartType == "IND" ? result["data_notice"] as? String : nil) ?? (chartType == "OPT" ? (result["data_notice"] as? String ?? "Historical option bars · waiting for updates") : (interval >= 1440 || (interval == 480 && session == "rth")) ? "IB historical bars · chart updates" : result["status"] as? String == "live" ? "IB Last ticks · display batches ≈250ms" : "Historical bars · waiting for IB Last ticks")
@@ -2267,6 +2342,7 @@ struct StockChartView: View {
 // Forward actual native bounds, independently of market-data updates.
 final class ChartViewportWebView: WKWebView {
     var viewportReady = false
+    var onUsableSize: (() -> Void)?
     private var sentSize: CGSize = .zero
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -2275,8 +2351,13 @@ final class ChartViewportWebView: WKWebView {
     func synchronizeViewport(force: Bool = false) {
         let size = bounds.size
         guard viewportReady, size.width > 0, size.height > 0,
-              force || size != sentSize else { return }
+              onUsableSize != nil || force || size != sentSize else { return }
         sentSize = size
+        if let deliver = onUsableSize {
+            onUsableSize = nil
+            deliver()
+            return
+        }
         evaluateJavaScript("window.setNativeViewport?.(\(size.width),\(size.height))", completionHandler: nil)
     }
 }
@@ -2467,14 +2548,23 @@ private struct StockChartWeb: UIViewRepresentable {
                     return
                 }
             }
-            let outgoing = packetDelivery.outgoing(packet)
-            guard let web else { return }
+            guard let web = web as? ChartViewportWebView else { return }
+            // A hidden WKWebView can discard the pending snapshot if a later
+            // delta overwrites it. Send the accumulated state at the first layout.
+            guard web.bounds.width > 0, web.bounds.height > 0 else {
+                web.onUsableSize = { [weak self] in self?.update() }
+                return
+            }
+            web.onUsableSize = nil
+            var delivery = packetDelivery
+            let outgoing = delivery.outgoing(packet)
             // Initial settings, cached bars and native dimensions enter JS together.
             // Do not display bars using a previous frame's formatter or canvas size.
             let state: [String: Any] = ["config": config, "packet": outgoing,
                                         "width": web.bounds.width, "height": web.bounds.height]
             guard let data = try? JSONSerialization.data(withJSONObject: state),
                   let json = String(data: data, encoding: .utf8) else { return }
+            packetDelivery = delivery
             bridgeBusy = true
             web.evaluateJavaScript("window.applyChartState(\(json))") { [weak self] _, error in
                 guard let self else { return }
@@ -2517,14 +2607,14 @@ private struct PositionProtectionEditor: View {
                     Toggle("Enable TP", isOn: $tpEnabled)
                     if tpEnabled {
                         Picker("TP input", selection: $mode) { Text("Target price").tag("price"); Text("Profit").tag("profit"); Text("Profit %").tag("percent") }
-                            .onChange(of: mode) { _, value in tp = value == "profit" ? "300" : value == "percent" ? "75" : String(state["tp"] as? Double ?? 0) }
+                            .onChange(of: mode) { _, value in tp = value == "profit" ? PhoneOrderTemplate.amount : value == "percent" ? "75" : String(state["tp"] as? Double ?? 0) }
                         TextField("TP", text: $tp).keyboardType(.decimalPad)
                         if let targetTP { Text("TP target: " + String(format: "%.4f", targetTP)).font(.caption) }
                     }
                     Toggle("Enable SL", isOn: $slEnabled)
                     if slEnabled {
-                        Picker("SL input", selection: $slMode) { Text("Target price").tag("price"); Text("Profit").tag("profit"); Text("Loss %").tag("percent") }
-                            .onChange(of: slMode) { _, value in sl = value == "profit" ? "300" : value == "percent" ? "10" : String(state["sl"] as? Double ?? 0) }
+                        Picker("SL input", selection: $slMode) { Text("Target price").tag("price"); Text("Loss").tag("profit"); Text("Loss %").tag("percent") }
+                            .onChange(of: slMode) { _, value in sl = value == "profit" ? PhoneOrderTemplate.amount : value == "percent" ? "10" : String(state["sl"] as? Double ?? 0) }
                         TextField("SL", text: $sl).keyboardType(.decimalPad)
                         if let targetSL { Text("SL target: " + String(format: "%.4f", targetSL)).font(.caption) }
                     }

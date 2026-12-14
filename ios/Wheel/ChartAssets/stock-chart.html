@@ -765,7 +765,15 @@ function holdingProfitText(row, unit, rules) {
 let holdingOverlayKey = '';
 function syncHoldingOverlays(config) {
  const rows = (config.display?.holdingsVisible===false?[]:(config.holdings || [])).filter(row => (Number.isFinite(row.price) && row.price > 0) || (row.kind === 'holding' && row.price === null));
- const visible = rows.filter(row => !(row.kind === 'holding' && config.paper?.active && config.paper?.position));
+ const visible = rows.filter(row => {
+  const ticket=config.paper;
+  if(row.kind!=='holding'||!ticket?.active||!ticket.position)return true;
+  // Deduplicate only against a line the native ticket can actually draw.
+  // Never borrow the displayed cost for an order or combine different sizes.
+  return config.display?.nativeCompact && ticket.known===true && !ticket.sync_error &&
+   !(Number.isFinite(ticket.entry)&&ticket.entry>0) && row.holding_contract===config.con_id &&
+   row.holding_quantity===ticket.position && Number.isFinite(row.price) && row.price>0;
+ });
  const signature = JSON.stringify([config.con_id, visible, !!config.dark, config.display?.profit, config.display?.positions, config.display?.positionUnit, config.priceRules]);
  if(signature === holdingOverlayKey) return;
  holdingOverlayKey = signature;
@@ -975,12 +983,47 @@ window.configure=(config)=>{const wasLocked=nativeTradingLocked();optionQuoteDar
 };
 // Preserve the latest candle's screen offset only when it was already in view.
 // Historical browsing stays anchored; same-candle ticks do no viewport work.
+function capturePhoneView(packet){
+ const last=previous.at(-1),source=countdownPacket;
+ if(!last||!source||!packet.bars?.length||packet.con_id!==source.con_id||
+    packet.account_epoch!==source.account_epoch||packet.interval!==source.interval||
+    packet.session!==source.session)return null;
+ const changed=packet.generation!==source.generation;
+ if(!changed&&packet.mode==='delta'&&packet.bars.every(b=>b.time===last.time))return null;
+ const range=chart.timeScale().getVisibleLogicalRange(),logical=latestBarLogical();
+ if(!range||logical===null)return null;
+ // Keep the last candle's screen offset when following. When reading history
+ // anchor to a real, visible candle, even across a gap fill or reconnect.
+ const follow=range.from<=logical&&logical<=range.to;
+ const center=(range.from+range.to)/2;
+ const anchor=follow?last:previous[Math.max(0,Math.min(previous.length-1,Math.round(previous.length-1+center-logical)))];
+ const x=timeToScreenCoordinate(anchor.time);
+ if(x===null)return null;
+ const at=follow?logical:screenToLogical(x);
+ if(at===null)return null;
+ const scale=activePriceScale();
+ const manual=changed&&!scale.options().autoScale?scale.getVisibleRange():null;
+ return {range,at,follow,time:anchor.time,manual};
+}
+function restorePhoneView(view){
+ if(!view)return;
+ const x=view.follow?null:timeToScreenCoordinate(view.time);
+ const at=view.follow?latestBarLogical():x===null?null:screenToLogical(x);
+ if(at!==null){
+  const shift=at-view.at,current=chart.timeScale().getVisibleLogicalRange();
+  const from=view.range.from+shift,to=view.range.to+shift;
+  if(!current||Math.abs(current.from-from)>.0001||Math.abs(current.to-to)>.0001)
+   chart.timeScale().setVisibleLogicalRange({from,to});
+ }
+ if(view.manual)activePriceScale().setVisibleRange(view.manual);
+}
 function captureTailView(packet){
+ if(displayOptions.nativeCompact)return capturePhoneView(packet);
  const last=previous.at(-1);if(!last||!packet.bars?.length||packet.bars.at(-1).time<=last.time||key!==[(packet.con_id||''),packet.generation,packet.interval,packet.session].join('-'))return null;
  const range=chart.timeScale().getVisibleLogicalRange(),logical=latestBarLogical();
  return range&&logical!==null&&range.from<=logical&&range.to>=logical?{range,logical}:null;
 }
-function restoreTailView(view){if(!view)return;const logical=latestBarLogical();if(logical===null)return;const shift=logical-view.logical;if(shift>0)chart.timeScale().setVisibleLogicalRange({from:view.range.from+shift,to:view.range.to+shift});}
+function restoreTailView(view){if(!view)return;if(displayOptions.nativeCompact)return restorePhoneView(view);const logical=latestBarLogical();if(logical===null)return;const shift=logical-view.logical;if(shift>0)chart.timeScale().setVisibleLogicalRange({from:view.range.from+shift,to:view.range.to+shift});}
 let projectedCandle=null;
 function restoreTradeCandle(){
  if(projectedCandle){series.update(projectedCandle.base);projectedCandle=null;updateReadout();}
@@ -998,11 +1041,14 @@ function receiveChartBars(packet){if(projectedCandle&&(packet.mode!=='delta'||pa
   for(const b of bars){series.update(b);if(b.time===previous.at(-1).time)previous[previous.length-1]=b;else previous.push(b);}
   updateReadout();updateATR();updateEMA();if(!sideReady&&!paperConfig.active){inferSide();clampLevels();}updateLines();restoreTailView(tailView);return;
  }
- if(packet.mode==='delta'&&key===incomingKey){const merged=new Map(previous.map(b=>[b.time,b]));for(const b of bars)merged.set(b.time,b);bars=[...merged.values()].sort((a,b)=>a.time-b.time);}const dateAxis=packet.interval>=1440;chart.applyOptions({timeScale:{timeVisible:!dateAxis,tickMarkMaxCharacterLength:dateAxis||packet.interval===480?8:5,tickMarkFormatter:(t,type)=>new Date(t*1000).toLocaleString('en-US',(dateAxis||packet.interval===480&&type<=LightweightCharts.TickMarkType.DayOfMonth)?(type===LightweightCharts.TickMarkType.Year?{timeZone:'America/New_York',year:'numeric'}:{timeZone:'America/New_York',month:'short',day:'numeric'}):{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',hour12:false})}});const newKey=(packet.con_id||'')+'-'+packet.generation+'-'+packet.interval+'-'+packet.session;if(key!==newKey||!previous.length){for(const overlay of [emaSeries,...extraEMASeries])overlay.setData([]);emaCache=null;mtfCaches.clear();key=newKey;closePriceMenu();priceAdd.hidden=true;readoutTime=null;readoutLatest=false;chart.clearCrosshairPosition();document.getElementById('readout').textContent='';activePriceScale().applyOptions({autoScale:true});series.setData(bars);chart.timeScale().setVisibleLogicalRange({from:bars.length-(displayOptions.nativeCompact?48:56),to:bars.length+4});}else if(bars.length&&bars[0].time<previous[0].time){const range=chart.timeScale().getVisibleLogicalRange();const offset=bars.findIndex(b=>b.time===previous[0].time);series.setData(bars);if(range&&offset>=0)chart.timeScale().setVisibleLogicalRange({from:range.from+offset,to:range.to+offset});}else if(bars.length){const last=previous[previous.length-1].time;const old=new Map(previous.map(b=>[b.time,b]));const revised=bars.some(b=>b.time<last&&JSON.stringify(old.get(b.time))!==JSON.stringify(b));if(revised){const range=chart.timeScale().getVisibleLogicalRange();series.setData(bars);if(range)chart.timeScale().setVisibleLogicalRange(range);}else for(const b of bars)if(b.time>=last)series.update(b);}previous=bars;updateATR();updateEMA();updateReadout();updateExecutionMarks();if(!sideReady&&!paperConfig.active){inferSide();clampLevels();}document.getElementById('empty').textContent=bars.length?'':'No bars for this session';updateLines();restoreTailView(tailView);}
+ if(packet.mode==='delta'&&key===incomingKey){const merged=new Map(previous.map(b=>[b.time,b]));for(const b of bars)merged.set(b.time,b);bars=[...merged.values()].sort((a,b)=>a.time-b.time);}const dateAxis=packet.interval>=1440;chart.applyOptions({timeScale:{timeVisible:!dateAxis,tickMarkMaxCharacterLength:dateAxis||packet.interval===480?8:5,tickMarkFormatter:(t,type)=>new Date(t*1000).toLocaleString('en-US',(dateAxis||packet.interval===480&&type<=LightweightCharts.TickMarkType.DayOfMonth)?(type===LightweightCharts.TickMarkType.Year?{timeZone:'America/New_York',year:'numeric'}:{timeZone:'America/New_York',month:'short',day:'numeric'}):{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',hour12:false})}});const newKey=(packet.con_id||'')+'-'+packet.generation+'-'+packet.interval+'-'+packet.session;if(key!==newKey||!previous.length){for(const overlay of [emaSeries,...extraEMASeries])overlay.setData([]);emaCache=null;mtfCaches.clear();key=newKey;closePriceMenu();priceAdd.hidden=true;readoutTime=null;readoutLatest=false;chart.clearCrosshairPosition();document.getElementById('readout').textContent='';activePriceScale().applyOptions({autoScale:true});series.setData(bars);chart.timeScale().setVisibleLogicalRange({from:bars.length-(displayOptions.nativeCompact?48:56),to:bars.length+4});}else if(bars.length&&bars[0].time<previous[0].time){const range=chart.timeScale().getVisibleLogicalRange();const offset=bars.findIndex(b=>b.time===previous[0].time);series.setData(bars);if(range&&offset>=0)chart.timeScale().setVisibleLogicalRange({from:range.from+offset,to:range.to+offset});}else if(bars.length){const last=previous[previous.length-1].time;const old=new Map(previous.map(b=>[b.time,b]));const revised=bars.some(b=>b.time<last&&['open','high','low','close','volume','end'].some(k=>old.get(b.time)?.[k]!==b[k]));if(revised){const range=chart.timeScale().getVisibleLogicalRange();series.setData(bars);if(range)chart.timeScale().setVisibleLogicalRange(range);}else for(const b of bars)if(b.time>=last)series.update(b);}previous=bars.slice();updateATR();updateEMA();updateReadout();updateExecutionMarks();if(!sideReady&&!paperConfig.active){inferSide();clampLevels();}document.getElementById('empty').textContent=bars.length?'':'No bars for this session';updateLines();restoreTailView(tailView);}
 window.receive=packet=>{
  receiveChartBars(packet);
  // Queue the forming candle on receipt so it can paint with the price ray.
- if(packet.display_last||projectedCandle)displayedTail(previous.at(-1),packet,displayTime(packet));
+ // WebKit can defer animation frames. Keep the native badge and drawn bar
+ // on the same packet even during the first frame after returning to the app.
+ if(displayOptions.nativeCompact)updateCountdown();
+ else if(packet.display_last||projectedCandle)displayedTail(previous.at(-1),packet,displayTime(packet));
 };
 function displayTime(packet){return packet?.server_time+Math.max(0,Date.now()-countdownReceived)/1000;}
 // Native charts prepare a useful history window, then page at the visible left edge.
@@ -1054,7 +1100,7 @@ new ResizeObserver(([entry])=>{
 function updateReadout(){
  const historical=readoutTime!==null&&!readoutLatest?previous.find(b=>b.time===readoutTime):null;
  const selected=historical||previous.at(-1);
- const b=projectedCandle&&!projectedCandle.previewOnly&&projectedCandle.base===selected?projectedCandle.drawn:selected;
+ const b=projectedCandle&&(displayOptions.nativeCompact||!projectedCandle.previewOnly)&&projectedCandle.base===selected?projectedCandle.drawn:selected;
  const text=b?`O ${priceText(b.open)}  H ${priceText(b.high)}  L ${priceText(b.low)}  C ${priceText(b.close)}`:'';
  if(readout.textContent!==text)readout.textContent=text;
  fitReadout(text);
@@ -1356,6 +1402,9 @@ function displayedTail(bar,p,now){
    series.update(drawn);projectedCandle={base:bar,drawn,previewOnly};updateReadout();
   }
  }else restoreTradeCandle();
+ // A display-only Last must never relabel a closed bar. Preview projections
+ // are disposable and do not change previous, indicator inputs or trade quotes.
+ if(displayOptions.nativeCompact)return projectedCandle?.base===bar?projectedCandle.drawn:bar;
  return {...bar,close:price};
 }
 function updateCountdown(){updateOptionQuote();const el=document.getElementById('countdown'),bar=displayedTail(previous.at(-1),countdownPacket,displayTime(countdownPacket));updateCurrentPriceRay(bar);el.hidden=!bar;if(!bar)return;const down=bar.close<bar.open;el.style.background=down?series.options().downColor:'#e0e0e0';el.style.color=down?'#f4f5f3':'#242424';const y=series.priceToCoordinate(bar.close);el.hidden=y===null||y<0||y>chart.paneSize().height;if(el.hidden)return;el.style.top=(y-9)+'px';el.style.width=axisBadgeWidth()+'px';document.getElementById('countdown-price').textContent=groupedPriceText(bar.close);const p=countdownPacket,elapsed=Math.max(0,(Date.now()-countdownReceived)/1000),left=p?.bar_closes_at-(p?.server_time+elapsed),timer=document.getElementById('countdown-time');timer.hidden=!(Number.isFinite(left)&&left>0);timer.textContent=timer.hidden?'':formatCountdown(Math.ceil(left));
@@ -1363,8 +1412,17 @@ function updateCountdown(){updateOptionQuote();const el=document.getElementById(
 function formatCountdown(s){const days=Math.floor(s/86400);const hours=Math.floor(s%86400/3600);const mins=Math.floor(s%3600/60);const secs=s%60;return days?days+'d '+hours+'h':hours?hours+':'+String(mins).padStart(2,'0')+':'+String(secs).padStart(2,'0'):String(mins).padStart(2,'0')+':'+String(secs).padStart(2,'0');}
 // WebKit suspends animation frames in the background. Reconcile immediately on
 // return using wall time, without waiting for transport or inventing another bar.
-document.addEventListener('visibilitychange',()=>{document.documentElement.dataset.background=String(document.hidden);if(!document.hidden)updateCountdown();});
-window.addEventListener('pageshow',updateCountdown);
+function resumeChartTail(){
+ if(document.hidden)return;
+ if(!displayOptions.nativeCompact){updateCountdown();return;}
+ const last=previous.at(-1);
+ if(last&&!projectedCandle)series.update(last);
+ updateCountdown();updateReadout();updateLatestBarButton();
+ requestAnimationFrame(()=>{if(!document.hidden)updateCountdown();});
+}
+document.addEventListener('visibilitychange',()=>{document.documentElement.dataset.background=String(document.hidden);resumeChartTail();});
+window.addEventListener('pageshow',resumeChartTail);
+window.addEventListener('chart-viewport-resized',()=>{if(displayOptions.nativeCompact)resumeChartTail();});
 const axisBadgeMeasure=document.createElement('canvas').getContext('2d');
 axisBadgeMeasure.font='500 11px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif';
 let axisBadgeWidthKey='',axisBadgeMeasuredWidth=42;
@@ -1547,7 +1605,7 @@ function positionNativeATR(){
  }
  atrBadge.classList.toggle('native-footer-atr',aligned);
 }
-function position(){drawExecutionMarks();document.body.style.setProperty('--axis-width',priceAxisWidth(window.priceAxisSide||'right')+'px');document.body.style.setProperty('--axis-badge-width',axisBadgeWidth()+'px');document.getElementById('chart-header').style.left=(plotLeft()+8)+'px';indicatorRow.style.left=(plotLeft()+8)+'px';window.drawVolatility?.();positionNativeATR();positionHoldingEdge();updateVisibleExtrema();updateCountdown();positionExtremaLabels();document.getElementById('chart-header').style.right=(priceAxisWidth('right')+7)+'px';updateLatestBarButton();drawPV();drawFVG();drawBarCount();for(const badge of holdingAxisBadges.values()){const price=Number(badge.dataset.price),y=series.priceToCoordinate(price);badge.hidden=y===null;badge.textContent=groupedPriceText(price);badge.style.width=axisBadgeWidth()+'px';if(y!==null)badge.style.top=(Math.min(chart.paneSize().height-16,Math.max(16,y))-9)+'px';}const axisRight=Math.ceil(priceAxisWidth(window.priceAxisSide||'right'))+(innerWidth<500?48:64);for(const badge of holdingBadges.values()){const y=badge.dataset.price===''?innerHeight-65:series.priceToCoordinate(Number(badge.dataset.price));badge.hidden=y===null;placeByPriceAxis(badge,axisRight);if(y!==null)badge.style.top=Math.min(chart.paneSize().height-16,Math.max(16,y))+'px';}for(const id of ['tp','sl','cancel'])placeByPriceAxis(document.getElementById(id),axisRight);placeByPriceAxis(document.getElementById('entry'),axisRight+23);for(const k of ['tp','sl','entry']){const y=series.priceToCoordinate(k==='entry'?entry:levels[k]);const h=document.getElementById(k);const onScreen=y!==null&&y>=12&&y<innerHeight-36;h.style.visibility=onScreen?'visible':'hidden';if(y!==null){h.style.top=(y-22)+'px';if(k==='entry'){const cancel=document.getElementById('cancel');cancel.style.top=h.style.top;cancel.style.visibility=h.style.visibility;}}}separateHoldingLabels();separatePriceAxisLabels();positionOrderConnectors();positionChartConfirmation();requestAnimationFrame(position);}position();
+function position(){requestAnimationFrame(position);updateCountdown();drawExecutionMarks();document.body.style.setProperty('--axis-width',priceAxisWidth(window.priceAxisSide||'right')+'px');document.body.style.setProperty('--axis-badge-width',axisBadgeWidth()+'px');document.getElementById('chart-header').style.left=(plotLeft()+8)+'px';indicatorRow.style.left=(plotLeft()+8)+'px';window.drawVolatility?.();positionNativeATR();positionHoldingEdge();updateVisibleExtrema();positionExtremaLabels();document.getElementById('chart-header').style.right=(priceAxisWidth('right')+7)+'px';updateLatestBarButton();drawPV();drawFVG();drawBarCount();for(const badge of holdingAxisBadges.values()){const price=Number(badge.dataset.price),y=series.priceToCoordinate(price);badge.hidden=y===null;badge.textContent=groupedPriceText(price);badge.style.width=axisBadgeWidth()+'px';if(y!==null)badge.style.top=(Math.min(chart.paneSize().height-16,Math.max(16,y))-9)+'px';}const axisRight=Math.ceil(priceAxisWidth(window.priceAxisSide||'right'))+(innerWidth<500?48:64);for(const badge of holdingBadges.values()){const y=badge.dataset.price===''?innerHeight-65:series.priceToCoordinate(Number(badge.dataset.price));badge.hidden=y===null;placeByPriceAxis(badge,axisRight);if(y!==null)badge.style.top=Math.min(chart.paneSize().height-16,Math.max(16,y))+'px';}for(const id of ['tp','sl','cancel'])placeByPriceAxis(document.getElementById(id),axisRight);placeByPriceAxis(document.getElementById('entry'),axisRight+23);for(const k of ['tp','sl','entry']){const y=series.priceToCoordinate(k==='entry'?entry:levels[k]);const h=document.getElementById(k);const onScreen=y!==null&&y>=12&&y<innerHeight-36;h.style.visibility=onScreen?'visible':'hidden';if(y!==null){h.style.top=(y-22)+'px';if(k==='entry'){const cancel=document.getElementById('cancel');cancel.style.top=h.style.top;cancel.style.visibility=h.style.visibility;}}}separateHoldingLabels();separatePriceAxisLabels();positionOrderConnectors();positionChartConfirmation();}position();
 // A WKWebView changes size in place when native full-screen controls appear.
 // Resize the canvas and restore the time window together; stale manual Y scaling
 // must not carry the full-screen pixel range into the shorter chart.

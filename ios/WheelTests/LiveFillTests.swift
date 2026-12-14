@@ -42,8 +42,14 @@ final class LiveFillTests: XCTestCase {
         XCTAssertEqual(FillHistoryFailureProtocol.historyReads, 1)
         XCTAssertTrue(store.orders.isEmpty)
         store.changeMode()
+        store.selectedTab = "portfolio"
         await store.refreshOrders()
         XCTAssertEqual(FillHistoryFailureProtocol.historyReads, 2, "A new account context has its own retry budget")
+        XCTAssertEqual(FillHistoryFailureProtocol.orderReads, 11)
+        store.selectedTab = "orders"
+        await store.refreshOrders()
+        XCTAssertEqual(FillHistoryFailureProtocol.historyReads, 2, "Opening Orders must respect the new retry budget")
+        XCTAssertEqual(FillHistoryFailureProtocol.orderReads, 12)
     }
 
     func testHistoryHTTPErrorRetainsServerRetryDelay() async {

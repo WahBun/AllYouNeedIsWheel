@@ -2,11 +2,6 @@ import Foundation
 import Observation
 
 enum RefreshLoop {
-    static func deferInitialFillHistory(recoveryAge: Duration?, tab: String, hasSnapshot: Bool, reconciliationNeeded: Bool) -> Bool {
-        guard let recoveryAge else { return false }
-        return recoveryAge < .seconds(5) && tab != "orders" && !hasSnapshot && !reconciliationNeeded
-    }
-
     static func shouldRefreshHistory(tab: String, showingHistory: Bool, active: Bool) -> Bool {
         active && tab == "orders" && showingHistory
     }
