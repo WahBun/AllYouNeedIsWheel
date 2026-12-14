@@ -2005,13 +2005,28 @@ final class TradingTests: XCTestCase {
         XCTAssertEqual(RefreshLoop.optionMetricsDelay(frozen: true, marketClosed: true,
             missing: true, failed: false, failures: 5, warming: false), 30)
     }
-    func testAccountRecoveryDefersOnlyOptionalInitialHistory() {
-        XCTAssertTrue(RefreshLoop.deferInitialFillHistory(recoveryAge: .seconds(4), tab: "portfolio", hasSnapshot: false, reconciliationNeeded: false))
-        XCTAssertFalse(RefreshLoop.deferInitialFillHistory(recoveryAge: .seconds(5), tab: "portfolio", hasSnapshot: false, reconciliationNeeded: false))
-        XCTAssertFalse(RefreshLoop.deferInitialFillHistory(recoveryAge: nil, tab: "portfolio", hasSnapshot: false, reconciliationNeeded: false))
-        XCTAssertFalse(RefreshLoop.deferInitialFillHistory(recoveryAge: .zero, tab: "orders", hasSnapshot: false, reconciliationNeeded: false))
-        XCTAssertFalse(RefreshLoop.deferInitialFillHistory(recoveryAge: .zero, tab: "portfolio", hasSnapshot: true, reconciliationNeeded: false))
-        XCTAssertFalse(RefreshLoop.deferInitialFillHistory(recoveryAge: .zero, tab: "portfolio", hasSnapshot: false, reconciliationNeeded: true))
+    func testReconnectReadsOrdersThenFillsOnceOnEveryTab() async {
+        let store = WheelStore()
+        store.demo = false; store.address = "https://mock.invalid"
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockProtocol.self]
+        store.trading = TradingSession(session: URLSession(configuration: config))
+        MockProtocol.fail = false; MockProtocol.statusCode = 200
+        MockProtocol.payload = { _ in ["success": true, "orders": []] }
+        defer { MockProtocol.payload = nil; MockProtocol.requests = [] }
+        for tab in ["portfolio", "trade", "orders", "settings"] {
+            store.changeMode()
+            store.selectedTab = tab
+            MockProtocol.requests = []
+            await store.refreshOrders()
+            await store.refreshOrders()
+            XCTAssertEqual(MockProtocol.requests.map { $0.url!.path }, [
+                "/api/options/check-orders", "/api/options/pending-orders", "/api/options/check-orders"
+            ], tab)
+            let history = MockProtocol.requests.filter { $0.url?.path == "/api/options/pending-orders" }
+            XCTAssertEqual(history.first?.httpMethod, "GET")
+            XCTAssertEqual(history.first?.url?.query, "executed=true")
+        }
     }
     func testAccountRecoveryStillReconcilesCurrentAndDisappearedOrders() async {
         let store = WheelStore()
@@ -2026,7 +2041,7 @@ final class TradingTests: XCTestCase {
         await store.refreshOrders()
         XCTAssertNil(store.orderError)
         XCTAssertNotNil(store.ordersUpdated)
-        XCTAssertEqual(MockProtocol.requests.map { $0.url!.path }, ["/api/options/check-orders"])
+        XCTAssertEqual(MockProtocol.requests.map { $0.url!.path }, ["/api/options/check-orders", "/api/options/pending-orders"])
         store.orders = [Order(id: 42, ticker: "TEST", quantity: 1, status: "processing")]
         MockProtocol.requests = []
         MockProtocol.payload = { request in
@@ -2385,7 +2400,7 @@ extension TradingTests {
         config.protocolClasses = [ChartStreamProtocol.self]
         let client = TradingSession(session: URLSession(configuration: config))
         func packet(_ sequence: Int, _ mode: String, _ close: Double) -> [String: Any] {
-            ["con_id": 7, "sequence": sequence, "generation": "one", "mode": mode,
+            ["con_id": 7, "interval": 1, "session": "all", "sequence": sequence, "generation": "one", "mode": mode,
              "bars": [["time": 60, "open": 10, "high": 12, "low": 9, "close": close]]]
         }
         ChartStreamProtocol.packets = [packet(1,"snapshot",10),packet(2,"delta",11),packet(4,"delta",12)]
@@ -2416,6 +2431,7 @@ extension TradingTests {
         RecentStockCharts.packets = [:]; RecentStockCharts.lastSaved = [:]
         RecentStockCharts.save(["bars": [["time": 60, "close": 10]], "bid": 10, "ask": 11,
                                 "quote_expires_at": 9999999999, "mode": "delta", "sequence": 10,
+                                "display_last": ["price": 123], "last_tick": 990, "received_at": 992,
                                 "server_time": 1000, "bar_closes_at": 1300, "chart_received_at": 900, "status": "live", "stream_id": "old"], key: "test")
         RecentStockCharts.packets = [:]
         let loaded = RecentStockCharts.load("test")?.1
@@ -2423,6 +2439,7 @@ extension TradingTests {
         XCTAssertNil(loaded?["bid"]); XCTAssertNil(loaded?["ask"])
         XCTAssertNil(loaded?["sequence"]); XCTAssertNil(loaded?["mode"])
         XCTAssertNil(loaded?["quote_expires_at"]); XCTAssertNil(loaded?["stream_id"])
+        XCTAssertNil(loaded?["display_last"]); XCTAssertNil(loaded?["last_tick"]); XCTAssertNil(loaded?["received_at"])
         XCTAssertEqual(loaded?["status"] as? String, "waiting")
         XCTAssertEqual(loaded?["bar_closes_at"] as? Int, 1300)
         XCTAssertEqual(loaded?["chart_received_at"] as? Int, 900)
@@ -2440,7 +2457,7 @@ private final class SuspendedChartProtocol: URLProtocol {
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
                                        headerFields: ["Content-Type": "text/event-stream"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        let packet = #"data: {"con_id":7,"sequence":1,"mode":"snapshot","generation":"same","bars":[]}"# + "\n\n"
+        let packet = #"data: {"con_id":7,"interval":5,"session":"all","sequence":1,"mode":"snapshot","generation":"same","bars":[]}"# + "\n\n"
         client?.urlProtocol(self, didLoad: Data(packet.utf8))
     }
     override func stopLoading() {

@@ -324,6 +324,82 @@ final class ChartViewportTests: XCTestCase {
         XCTAssertEqual(rows.map(\.doubleValue), [661.11, 660.31, 660.91, 1, 1, 660.91, 2])
     }
 
+    func testPhonePositionFallbackAndTotalAmountTemplate() async throws {
+        let (web, window) = try await loadNativeChart()
+        defer { window.isHidden = true; web.removeFromSuperview(); web.stopLoading() }
+        let stock = Position(symbol: "TQQQ", position: 21, security_type: "STK", con_id: 72539702, avg_cost: 45.83)
+        let rows = ChartHoldingOverlay.rows(positions: [stock], conID: 72539702, symbol: "TQQQ", type: "STK", chinese: false)
+        XCTAssertEqual(rows.first?["price"] as? Double, 45.83)
+        XCTAssertEqual(rows.first?["title"] as? String, "21 · IB Avg*")
+        let future = Position(symbol: "MES", position: 3, security_type: "FUT", con_id: 840227391, avg_cost: 35000, multiplier: 5)
+        let derivative = ChartHoldingOverlay.rows(positions: [future], conID: 840227391, symbol: "MES", type: "FUT", chinese: false)
+        XCTAssertEqual(derivative.first?["price"] as? Double, 7000)
+        let result = try await web.callAsyncJavaScript("""
+        const id=72539702, config={con_id:id,holdings:rows,quantity:21,entry:0,multiplier:1,
+          display:{tradingLocked:true,nativeCompact:true},priceRules:[{low:0,increment:.01}],
+          paper:{known:true,enabled:false,active:true,position:21,side:1,entry:null}};
+        const show=(entry,position=21)=>applyChartState({width:393,height:700,
+          config:{...config,entry,paper:{...config.paper,entry,position}},
+          packet:{con_id:id,symbol:'TQQQ',security_type:'STK',generation:'1',session:'rth',interval:5,
+            bars:[{time:1797242400,open:45.75,high:46,low:45.70,close:45.89}]}});
+        show(0);
+        const waiting=holdingLines.size===1&&Math.abs([...holdingLines.values()][0].options().price-45.83)<.00001;
+        show(45.83);
+        const exact=holdingLines.size===0&&entryLine!==null;
+        show(0,5);
+        const mismatch=holdingLines.size===0;
+        applyChartState({width:393,height:700,config:{con_id:840227391,entry:7000,quantity:3,multiplier:5,
+          priceRules:[{low:0,increment:.25}],display:{tradingLocked:true,nativeCompact:true},
+          tpEnabled:true,slEnabled:true,tpDistance:300,slDistance:300,tpMode:'profit',slMode:'profit',templateRevision:2,
+          paper:{enabled:false,active:false}},packet:{con_id:840227391,symbol:'MES',security_type:'FUT',
+          session:'all',interval:5,generation:'2',bars:[{time:1797242400,open:7000,high:7050,low:6950,close:7010}]}});
+        const long=templatePrices(7000,1,3),short=templatePrices(7000,-1,3);
+        return [waiting,exact,mismatch,long.tp,long.sl,short.tp,short.sl,nativeTradingLocked()];
+        """, arguments: ["rows": rows], in: nil, contentWorld: .page)
+        let values = try XCTUnwrap(result as? [NSNumber])
+        XCTAssertEqual(values.map(\.doubleValue), [1,1,1,7020,6980,6980,7020,1])
+    }
+
+    func testPhoneFiveMinuteBoundaryCalibrationAndResume() async throws {
+        let (web, window) = try await loadNativeChart()
+        defer { window.isHidden = true; web.removeFromSuperview(); web.stopLoading() }
+        let result = try await web.callAsyncJavaScript("""
+        const t=1797242400, cid=840227399;
+        const base={time:t-300,open:26695.5,high:26713,low:26692.25,close:26698.75,volume:901};
+        const history=Array.from({length:96},(_,i)=>({...base,time:t-(96-i)*300}));
+        const p={account_epoch:'A',con_id:cid,symbol:'MNQ',local_symbol:'MNQH7',security_type:'FUT',
+          session:'all',generation:'1',interval:5,last_tick:t-1,server_time:t-0.1,bar_closes_at:t};
+        const config={con_id:cid,entry:0,quantity:1,priceRules:[{low:0,increment:.25}],display:{nativeCompact:true}};
+        const send=(changes,cfg)=>applyChartState({width:393,height:700,config:cfg,packet:{...p,...changes}});
+        send({mode:'snapshot',bars:history},config);
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+        const badge=()=>Number(document.getElementById('countdown-price').textContent.replaceAll(',',''));
+        const tail=()=>series.data().at(-1);
+        const first={time:t,open:26697.25,high:26697.25,low:26697.25,close:26697.25};
+        const live={mode:'delta',server_time:t+1.2,last_tick:t+.604,bar_closes_at:t+300};
+        send({...live,bars:[first]});
+        const firstAgrees=tail().close===26697.25&&badge()===tail().close&&previous.length===97;
+        const next={...first,high:26698.75,low:26694.25,close:26696.5};
+        send({...live,server_time:t+4,last_tick:t+3.8,bars:[next]});
+        const priceAgrees=tail().close===26696.5&&badge()===tail().close;
+        send({...live,server_time:t+5,last_tick:t+3.8,bars:[{...base,volume:902}]});
+        const lateKept=previous.at(-2).volume===902&&tail().close===26696.5&&previous.length===97;
+        send({...live,server_time:t+301,bars:[],bar_closes_at:null,
+           display_last:{ray_only:true,price:26698.25,time:t+301,expires_at:t+304}});
+        updateCountdown();
+        const noFalseRoll=badge()===tail().close&&previous.length===97;
+        chart.timeScale().setVisibleLogicalRange({from:15,to:50});
+        const before=chart.timeScale().getVisibleLogicalRange();
+        send({...live,generation:'2',mode:'snapshot',bars:[...history,next],server_time:t+305,bar_closes_at:null});
+        const after=chart.timeScale().getVisibleLogicalRange();
+        return [firstAgrees,priceAgrees,lateKept,noFalseRoll,Math.abs(before.from-after.from)<.01&&Math.abs(before.to-after.to)<.01];
+        """, arguments: [:], in: nil, contentWorld: .page)
+        let checks = try XCTUnwrap(result as? [NSNumber])
+        XCTAssertEqual(checks.map(\.boolValue), [true,true,true,true,true],
+                       "First trade, next trade, prior-bar correction, no out-of-bucket ray, historical viewport")
+    }
+
+
     func testNativeFuturesCandleFollowsETHLastOnReceipt() async throws {
         let (web, window) = try await loadNativeChart()
         defer { window.isHidden = true; web.removeFromSuperview(); web.stopLoading() }

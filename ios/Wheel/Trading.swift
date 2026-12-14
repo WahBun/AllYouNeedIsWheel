@@ -705,6 +705,7 @@ final class TradingSession {
 
     func chartStream(base: String, conID: Int, interval: Int, marketSession: String,
                      receive: @escaping ([String: Any]) -> Void) async throws {
+        let scope = PhoneChartScope(conID: conID, interval: interval, session: marketSession, epoch: accountEpoch)
         var url = URLComponents(url: try endpoint(base, "api/portfolio/stock-chart-stream/\(conID)"), resolvingAgainstBaseURL: false)!
         url.queryItems = [URLQueryItem(name: "interval", value: String(interval)), URLQueryItem(name: "session", value: marketSession)]
         var request = URLRequest(url: url.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
@@ -729,40 +730,15 @@ final class TradingSession {
             }
         }
         defer { watchdog.cancel() }
-        var sequence = 0
-        var bars: [Int: [String: Any]] = [:]
-        var orderedTimes: [Int] = []
-        var generation: String?
-        let streamID = UUID().uuidString
+        var stream = PhoneChartStream(scope: scope)
         try await withTaskCancellationHandler {
             for try await line in bytes.lines {
                 try Task.checkCancellation()
+                guard accountEpoch == scope.epoch else { throw CancellationError() }
                 guard line.hasPrefix("data: "), let data = line.dropFirst(6).data(using: .utf8),
-                      var packet = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let next = packet["sequence"] as? Int,
-                      packet["con_id"] as? Int == conID,
-                      let updates = packet["bars"] as? [[String: Any]] else { continue }
-                if packet["mode"] as? String == "snapshot" {
-                    bars = [:]; orderedTimes = []; generation = packet["generation"] as? String
-                } else if sequence == 0 || next != sequence + 1 || generation != packet["generation"] as? String {
-                    throw AppError.message("Chart stream resynchronizing")
-                }
-                sequence = next
+                      let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let packet = try stream.receive(payload) else { continue }
                 lastPacket = Date()
-                var reorder = false
-                for bar in updates {
-                    if let stamp = bar["time"] as? Int {
-                        if bars[stamp] == nil {
-                            if let last = orderedTimes.last, stamp < last { reorder = true }
-                            orderedTimes.append(stamp)
-                        }
-                        bars[stamp] = bar
-                    }
-                }
-                if reorder { orderedTimes.sort() }
-                packet["stream_id"] = streamID
-                packet["changed_bars"] = updates
-                packet["bars"] = orderedTimes.compactMap { bars[$0] }
                 receive(packet)
             }
         } onCancel: {
