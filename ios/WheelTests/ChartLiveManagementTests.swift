@@ -101,7 +101,7 @@ final class ChartLiveManagementTests: XCTestCase {
         XCTAssertThrowsError(try request("add", received: now.addingTimeInterval(-4)))
     }
     func testTerminalOptionClosePricesAndJoinMatchReviewedBook() throws {
-        for (position, expected) in [(2.0, 2.1), (-2.0, 2.2)] {
+        for (position, expected) in [(2.0, 2.15), (-2.0, 2.15)] {
             let q = packet.merging(["security_type": "OPT"]) { _, n in n }
             let request = try TradeRules.liveChartManagementRequest(["action": "close", "expected_ref": "owned"],
                 state: state(position), packet: q, conID: 7, epoch: "test", received: now, now: now, terminalChart: true)
@@ -112,6 +112,82 @@ final class ChartLiveManagementTests: XCTestCase {
             XCTAssertNil(TradeRules.joinQuote("ask", packet: packet.merging(change) { _, n in n }, conID: 7, epoch: "test", received: now, now: now))
         }
     }
+    private func terminalRequest(_ action: String, _ size: Double, changes: [String: Any] = [:],
+                                 quote: [String: Any] = [:], fields: [String: Any] = [:]) throws -> [String: Any] {
+        let snapshot = [["position": size, "entry": 2.123]]
+        var current = state(size)
+        current.merge(["entry": 2.123, "edit_snapshot": snapshot, "be_allowed": true]) { _, n in n }
+        current.merge(changes) { _, n in n }
+        var book = packet
+        book["security_type"] = "OPT"
+        book.merge(quote) { _, n in n }
+        var intent: [String: Any] = action == "close" ? TradeRules.chartCloseRequest(current) :
+            ["action": action, "expected_ref": "owned", "expected_snapshot": snapshot]
+        intent.merge(fields) { _, n in n }
+        return try TradeRules.liveChartManagementRequest(intent, state: current, packet: book,
+            conID: 7, epoch: "test", received: now, now: now, terminalChart: true)
+    }
+
+    func testOptionMidRoundsToReviewedTickWithoutChangingFuturesOrManualLimits() throws {
+        for size in [2.0, -2.0] {
+            let mid = try terminalRequest("close", size, quote: ["bid": 178.33, "ask": 179.0])
+            XCTAssertEqual(mid["exit_price"] as? Double, size > 0 ? 178.67 : 178.66)
+            XCTAssertEqual(mid["exit_type"] as? String, "LMT")
+            XCTAssertEqual(mid["expected_position"] as? Double, size)
+            let grid: [[String: Double]] = [["low": 0, "increment": 0.01], ["low": 3, "increment": 0.05]]
+            let stepped = try terminalRequest("close", size, quote: ["bid": 3.10, "ask": 3.15, "price_rules": grid])
+            XCTAssertEqual(stepped["exit_price"] as? Double, size > 0 ? 3.15 : 3.10)
+            let future = try terminalRequest("close", size, quote: ["security_type": "FUT"])
+            XCTAssertEqual(future["exit_price"] as? Double, size > 0 ? 2.1 : 2.2)
+            let manual = try terminalRequest("close", size, fields: ["exit_type": "LMT", "exit_price": 1.98])
+            XCTAssertEqual(manual["exit_price"] as? Double, 1.98)
+        }
+    }
+
+    func testOptionCloseAndNewStopRequireCurrentTwoSidedBook() {
+        for quote in [["bid": NSNull()], ["ask": 2.301], ["bid": 2.4], ["price_rules": []],
+                      ["quote_expires_at": 999.0], ["account_epoch": "other"], ["con_id": 8]] as [[String: Any]] {
+            for action in ["close", "be"] {
+                XCTAssertThrowsError(try terminalRequest(action, 1, quote: ["bid": 2.15].merging(quote) { _, n in n }))
+            }
+        }
+    }
+
+    func testUnprotectedOptionBreakEvenUsesPositionBasisAndExecutableSide() throws {
+        for size in [2.0, -2.0] {
+            let target = size > 0 ? 2.14 : 2.11
+            let quote = size > 0 ? ["bid": 2.15] : ["bid": 2.05, "ask": 2.10]
+            let stop = try terminalRequest("be", size, quote: quote)
+            XCTAssertEqual(stop["reviewed_be_price"] as? Double, target)
+            XCTAssertEqual(stop["manual_stop_quantity"] as? Bool, true)
+            XCTAssertEqual(stop["expected_position"] as? Double, size)
+            XCTAssertEqual(stop["expected_ref"] as? String, "owned")
+            XCTAssertNil(stop["exit_price"])
+            let confirm = ["reviewed_be_price": target, "expected_position": size]
+            _ = try terminalRequest("be", size, quote: quote, fields: confirm)
+            XCTAssertThrowsError(try terminalRequest("be", size, quote: [size > 0 ? "bid" : "ask": target], fields: confirm))
+            XCTAssertThrowsError(try terminalRequest("be", size, changes: ["entry": 2.11], quote: quote, fields: confirm))
+            XCTAssertThrowsError(try terminalRequest("be", -size, quote: quote, fields: confirm))
+        }
+    }
+
+    func testOptionBreakEvenRejectsConflictsAndPreservesWorkingStopPath() throws {
+        let quote = ["bid": 2.15]
+        for changes in [["be_allowed": false], ["tp": 3.0], ["closing": true], ["edit_snapshot": []],
+                        ["orders": [["role": "trim_1", "status": "PendingCancel"]]],
+                        ["orders": [["role": "sl", "status": "Submitted"]]]] as [[String: Any]] {
+            XCTAssertThrowsError(try terminalRequest("be", 1, changes: changes, quote: quote))
+        }
+        for fields in [["expected_ref": "other"], ["expected_snapshot": []], ["reviewed_be_price": 2.15]] as [[String: Any]] {
+            XCTAssertThrowsError(try terminalRequest("be", 1, quote: quote, fields: fields))
+        }
+        let closed: [[String: Any]] = [["role": "tp_1", "status": "Filled"], ["role": "sl", "status": "Cancelled"]]
+        _ = try terminalRequest("be", 1, changes: ["orders": closed], quote: quote)
+        let existing = try terminalRequest("be", 1, changes: ["sl": 1.95], quote: ["quote_expires_at": 999.0])
+        XCTAssertNil(existing["reviewed_be_price"])
+        XCTAssertEqual(existing["expected_ref"] as? String, "owned")
+    }
+
     func testReviewedBreakEvenMatchesContractTickInEitherDirection() {
         let rules: [[String: Any]] = [["low": 0.0, "increment": 0.25]]
         XCTAssertEqual(ChartProtectionMath.breakEven(entry: 10.10, position: 2, rules: rules), 10.50)
