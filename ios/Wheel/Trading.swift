@@ -267,10 +267,22 @@ enum TradeRules {
         state["live_initial_scope"] as? Bool == true ? 1 : securityType == "STK" ? 1000 : 10
     }
 
+    static func hasOptionExit(_ state: [String: Any]) -> Bool {
+        if (state["tp"] as? Double ?? 0) > 0 || (state["sl"] as? Double ?? 0) > 0 ||
+            state["closing"] as? Bool == true { return true }
+        return (state["orders"] as? [[String: Any]] ?? []).contains { row in
+            guard let role = (row["role"] as? String)?.split(separator: "_").first,
+                  ["tp", "sl", "trim", "close"].contains(String(role)) else { return false }
+            return !["Filled", "Cancelled", "ApiCancelled"].contains(row["status"] as? String ?? "")
+        }
+    }
+
     static func liveChartManagementRequest(_ incoming: [String: Any], state: [String: Any], packet: [String: Any], conID: Int, epoch: String?, received: Date?, now: Date = .now, terminalChart: Bool = false) throws -> [String: Any] {
+        let option = terminalChart && packet["security_type"] as? String == "OPT"
+        let newStop = option && incoming["action"] as? String == "be" && (state["sl"] as? Double ?? 0) == 0
         let useMid = ["OPT", "STK"].contains(packet["security_type"] as? String ?? "")
         guard useMid || (terminalChart && incoming["action"] as? String == "close" && packet["security_type"] as? String == "FUT") || state["live_chart_scope"] as? Bool == true || state["live_options_scope"] as? Bool == true || state["live_initial_scope"] as? Bool == true,
-              let action = incoming["action"] as? String, ["add", "trim", "close"].contains(action) else { return incoming }
+              let action = incoming["action"] as? String, newStop || ["add", "trim", "close"].contains(action) else { return incoming }
         guard let position = state["position"] as? Double, position.isFinite, position != 0,
               let ref = state["order_ref"] as? String, !ref.isEmpty,
               incoming["expected_ref"] as? String == ref,
@@ -282,7 +294,7 @@ enum TradeRules {
         body["expected_position"] = position
         let typeField = action == "add" ? "entry_type" : "exit_type"
         let priceField = action == "add" ? "entry" : "exit_price"
-        if body[priceField] != nil || body[typeField] != nil {
+        if !newStop && (body[priceField] != nil || body[typeField] != nil) {
             let allowed = action == "add" ? ["LMT", "STP"] : ["LMT"]
             guard let selected = body[priceField] as? Double, selected.isFinite, selected > 0, allowed.contains(body[typeField] as? String ?? "") else {
                 throw AppError.message("Live order management requires an explicit valid price.")
@@ -302,19 +314,40 @@ enum TradeRules {
             throw AppError.message("Wait for a fresh quote for this account and contract.")
         }
         var price = quote
-        let optionClose = terminalChart && action == "close" && packet["security_type"] as? String == "OPT" && body["source"] as? String != "sl-drag-mid"
-        if optionClose {
-            let rules = (packet["price_rules"] as? [[String: Double]] ?? []).sorted { ($0["low"] ?? 0) > ($1["low"] ?? 0) }
-            guard let step = rules.first(where: { ($0["low"] ?? 0) <= price })?["increment"], step.isFinite, step > 0,
-                  abs(price / step - (price / step).rounded()) < 1e-7 else { throw AppError.message("Waiting for a valid option quote on the contract price grid.") }
-        } else if useMid {
+        if useMid {
+            let rules = (packet["price_rules"] as? [[String: Double]] ?? []).filter {
+                ($0["low"]?.isFinite ?? false) && ($0["increment"]?.isFinite ?? false) && ($0["increment"] ?? 0) > 0
+            }.sorted { ($0["low"] ?? 0) < ($1["low"] ?? 0) }
+            func aligned(_ value: Double) -> Bool {
+                guard let step = rules.last(where: { ($0["low"] ?? 0) <= value })?["increment"] else { return false }
+                return abs(value / step - (value / step).rounded()) < 1e-7
+            }
+            if option && (action == "close" || newStop) && !(aligned(bid) && aligned(ask)) {
+                throw AppError.message("Waiting for a valid option quote on the contract price grid.")
+            }
+            if newStop {
+                guard state["be_allowed"] as? Bool == true, position.rounded() == position,
+                      let entry = state["entry"] as? Double,
+                      let snapshot = state["edit_snapshot"] as? [[String: Any]], !snapshot.isEmpty,
+                      let expected = incoming["expected_snapshot"] as? [[String: Any]],
+                      (snapshot as NSArray).isEqual(to: expected), !hasOptionExit(state),
+                      let target = ChartProtectionMath.breakEven(entry: entry, position: position, rules: rules),
+                      aligned(target), incoming["reviewed_be_price"] == nil || incoming["reviewed_be_price"] as? Double == target else {
+                    throw AppError.message("Review the option position and existing exits before adding a BE stop.")
+                }
+                guard position > 0 ? bid > target : ask < target else {
+                    throw AppError.message(position > 0 ? "The bid must be above the BE stop." : "The ask must be below the BE stop.")
+                }
+                body["manual_stop_quantity"] = true
+                body["reviewed_be_price"] = target
+                return body
+            }
             let mid = bid + (ask - bid) / 2
             let buy = action == "add" ? position > 0 : position < 0
-            let rules = (packet["price_rules"] as? [[String: Double]] ?? []).filter { ($0["low"]?.isFinite ?? false) && ($0["increment"]?.isFinite ?? false) && ($0["increment"] ?? 0) > 0 }.sorted { ($0["low"] ?? 0) > ($1["low"] ?? 0) }
-            guard let tick = rules.first(where: { ($0["low"] ?? 0) <= mid })?["increment"] else { throw AppError.message("Waiting for contract price increments.") }
+            guard let tick = rules.last(where: { ($0["low"] ?? 0) <= mid })?["increment"] else { throw AppError.message("Waiting for contract price increments.") }
             price = (buy ? floor(mid / tick + 1e-9) : ceil(mid / tick - 1e-9)) * tick
             price = (price * 1e10).rounded() / 1e10
-            guard price > 0, let finalTick = rules.first(where: { ($0["low"] ?? 0) <= price })?["increment"], abs(price / finalTick - (price / finalTick).rounded()) < 1e-7 else { throw AppError.message("Midpoint does not match contract price increments.") }
+            guard price > 0, aligned(price) else { throw AppError.message("Midpoint does not match contract price increments.") }
         }
         body[typeField] = "LMT"; body[priceField] = price
         if action == "add" {

@@ -609,10 +609,17 @@ struct StockChartView: View {
                 guard entryEditable, review.position == 0 else { return }
                 intent["action"] = "edit_entry"; intent["cancel"] = true
             } else {
+                if review.createsOptionStop {
+                    guard chartType == "OPT", packet["security_type"] as? String == "OPT",
+                          review.cost == paperState["entry"] as? Double, !TradeRules.hasOptionExit(paperState) else {
+                        paperMessage = "Order changed. Review it again."; return
+                    }
+                }
                 intent["action"] = "be"; intent["reviewed_be_price"] = review.price
             }
             paperAction(intent); return
         }
+        guard !review.optionMid || (chartType == "OPT" && packet["security_type"] as? String == "OPT") else { return }
         intent["action"] = "close"
         do {
             let fresh = try TradeRules.liveChartManagementRequest(intent, state: paperState, packet: packet, conID: review.cid,
@@ -727,12 +734,17 @@ struct StockChartView: View {
             if let type = body["entry_type"] as? String, ["LMT", "STP"].contains(type) { entryType = type }
             if let price = body["entry"] as? Double { entry = String(price) }
         }
+        if chartType == "OPT",
+           (body["action"] as? String == "close" && body["exit_price"] == nil) || (body["action"] as? String == "be" && createsOptionStop),
+           packet["security_type"] as? String != "OPT" {
+            paperMessage = "Wait for a fresh quote for this account and contract."; return
+        }
         do { body = try TradeRules.liveChartManagementRequest(body, state: paperState, packet: packet, conID: cid, epoch: store.trading.accountEpoch, received: received, terminalChart: true) }
         catch { paperMessage = connectionMessage(error); return }
         if incoming["exit_price"] == nil, body["action"] as? String == "close", !oneClickTrading, body["chart_confirmed"] as? Bool != true,
            let price = body["exit_price"] as? Double, let position = body["expected_position"] as? Double,
            let ref = body["expected_ref"] as? String, let epoch = store.trading.accountEpoch {
-            positionReview = PositionReview(kind: .close, base: store.address, epoch: epoch, group: selectedOrderGroup, ref: ref,
+            positionReview = PositionReview(optionMid: chartType == "OPT", kind: .close, base: store.address, epoch: epoch, group: selectedOrderGroup, ref: ref,
                                       symbol: chartSymbol, cid: cid, position: position, price: price)
             return
         }
@@ -743,10 +755,14 @@ struct StockChartView: View {
             if be || cancelFromClose {
                 let snapshot = paperState["edit_snapshot"] as? [[String: Any]] ?? []
                 let position = paperState["position"] as? Double ?? 0
-                let price = be ? ChartProtectionMath.breakEven(entry: paperState["entry"] as? Double ?? 0, position: position,
-                                                            rules: packet["price_rules"] as? [[String: Any]] ?? []) : paperState["entry"] as? Double
+                let createStop = be && createsOptionStop
+                let cost = paperState["entry"] as? Double
+                let price = createStop ? body["reviewed_be_price"] as? Double : be
+                    ? ChartProtectionMath.breakEven(entry: cost ?? 0, position: position, rules: packet["price_rules"] as? [[String: Any]] ?? [])
+                    : cost
                 guard let price else { paperMessage = "Waiting for the order price and contract increment."; return }
-                positionReview = PositionReview(kind: be ? .breakEven : .cancelEntry, snapshot: snapshot,
+                positionReview = PositionReview(createsOptionStop: createStop, cost: cost,
+                    kind: be ? .breakEven : .cancelEntry, snapshot: snapshot,
                     base: store.address, epoch: epoch, group: selectedOrderGroup, ref: ref, symbol: chartSymbol,
                     cid: cid, position: position, price: price)
                 return
@@ -860,6 +876,9 @@ struct StockChartView: View {
     @State private var showInfo = false
     private struct PositionReview: Identifiable {
         enum Kind { case close, breakEven, cancelEntry }
+        var createsOptionStop = false
+        var optionMid = false
+        var cost: Double?
         let kind: Kind
         var snapshot: [[String: Any]] = []
         let id = UUID()
@@ -1362,6 +1381,20 @@ struct StockChartView: View {
     private var adjustmentAllowed: Bool {
         paperEnabled && !paperBusy && paperState["known"] as? Bool == true && positionSize > 0 && (adjustmentAction == "trim" ? canTrim : canAdd)
     }
+    private var createsOptionStop: Bool {
+        chartType == "OPT" && positionSize > 0 && (paperState["sl"] as? Double ?? 0) == 0
+    }
+    private var breakEvenUnavailable: Bool {
+        if paperBusy || (store.chartTradingAvailable && !paperEnabled) ||
+            (packet["price_rules"] as? [[String: Any]])?.isEmpty != false { return true }
+        if paperEnabled {
+            guard paperState["be_allowed"] as? Bool == true else { return true }
+            if createsOptionStop {
+                return (paperState["entry"] as? Double ?? 0) <= 0 || TradeRules.hasOptionExit(paperState)
+            }
+        } else if protectionOption(chartType, "sl") == "off" || beApplied { return true }
+        return validEntry <= 0
+    }
     private var positionSize: Int { Int(abs(paperState["position"] as? Double ?? 0)) }
     private var adjustmentLimit: Int { adjustmentAction == "trim" ? min(positionSize, (paperState["trim_available"] as? NSNumber)?.intValue ?? positionSize) : ((paperState["add_available"] as? NSNumber)?.intValue ?? 0) }
     @State private var showChartStatus = false
@@ -1801,9 +1834,20 @@ struct StockChartView: View {
                             .tint(.blue).disabled(!paperEnabled || paperBusy || !canAdd || positionSize == 0)
                         Button { adjustmentAction = "trim"; adjustmentQuantity = 1; adjustmentRef = paperState["order_ref"] as? String ?? ""; adjustmentCID = chartID; showAdjustment = true } label: { Text("Trim").frame(minWidth: 0, maxWidth: .infinity, minHeight: 30).overlay { PositionActionFlow(color: .purple) } }
                             .tint(.purple).disabled(!paperEnabled || paperBusy || !canTrim || positionSize == 0)
-                        Button { if paperEnabled { paperAction(["action": "be", "expected_ref": paperState["order_ref"] ?? "", "expected_snapshot": paperState["edit_snapshot"] ?? ""]) } else { beRevision += 1 } } label: { Text("BE").frame(minWidth: 0, maxWidth: .infinity, minHeight: 30).overlay { PositionActionFlow(color: .purple) } }.tint(.purple).disabled(paperBusy || (store.chartTradingAvailable && !paperEnabled) || (paperEnabled && (paperState["be_allowed"] as? Bool != true)) || (!paperEnabled && protectionOption(chartType, "sl") == "off") || (!paperEnabled && beApplied) || validEntry <= 0 || (packet["price_rules"] as? [[String: Any]])?.isEmpty != false)
+                        Button {
+                            if paperEnabled {
+                                paperAction(["action": "be", "expected_ref": paperState["order_ref"] ?? "",
+                                             "expected_snapshot": paperState["edit_snapshot"] ?? ""])
+                            } else { beRevision += 1 }
+                        } label: {
+                            Text(verbatim: createsOptionStop ? "BE · GTC" : "BE")
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 30)
+                                .overlay { PositionActionFlow(color: .purple) }
+                        }.tint(.purple).disabled(breakEvenUnavailable)
+                            .accessibilityLabel(Text(verbatim: createsOptionStop ? localizedLabel("New BE stop · STP GTC", locale: locale) : "BE"))
                     }
-                    Button { if paperEnabled { paperAction(["action": "close", "expected_ref": paperState["order_ref"] ?? ""]) } else if validEntry > 0 { entry = "0" } else { showClosePreview = true } } label: { Text("Close Position").font(.system(size: 14, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.65).frame(minWidth: 0, maxWidth: .infinity, minHeight: 30) }.tint(.orange).disabled(paperBusy || paperState["close_allowed"] as? Bool == false || (paperState["position_only"] as? Bool == true && paperState["position_manageable"] as? Bool != true) || paperState["closing"] as? Bool == true || (store.chartTradingAvailable ? (!paperEnabled || !paperActive) : validEntry <= 0))
+                    Button { if paperEnabled { paperAction(["action": "close", "expected_ref": paperState["order_ref"] ?? ""]) } else if validEntry > 0 { entry = "0" } else { showClosePreview = true } } label: { Text(verbatim: localizedLabel(chartType == "OPT" && positionSize > 0 ? "Close · Mid GTC" : "Close Position", locale: locale)).font(.system(size: 14, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.65).frame(minWidth: 0, maxWidth: .infinity, minHeight: 30) }.tint(.orange).disabled(paperBusy || paperState["close_allowed"] as? Bool == false || (paperState["position_only"] as? Bool == true && paperState["position_manageable"] as? Bool != true) || paperState["closing"] as? Bool == true || (store.chartTradingAvailable ? (!paperEnabled || !paperActive) : validEntry <= 0))
                     }
                 }.font(.system(size: 13, weight: .semibold))
             }.buttonStyle(.bordered)
@@ -1841,11 +1885,14 @@ struct StockChartView: View {
             let price = review.price.formatted(.number.precision(.fractionLength(0...8)))
             let size = abs(review.position).formatted()
             let title: String, message: String
+            let side = localizedLabel(review.position > 0 ? "Sell" : "Buy", locale: locale)
             switch review.kind {
             case .close:
-                title = "Review close limit"; message = "\(review.position > 0 ? "Sell" : "Buy") \(size) \(review.symbol) @ \(price)"
+                title = localizedLabel(review.optionMid ? "Close at Mid · LMT GTC" : "Review close limit", locale: locale)
+                message = "\(side) \(size) \(review.symbol) @ \(price)"
             case .breakEven:
-                title = "Review break-even stop"; message = "\(review.symbol) · \(size) · Stop @ \(price)"
+                title = localizedLabel(review.createsOptionStop ? "New BE stop · STP GTC" : "Review break-even stop", locale: locale)
+                message = "\(side) \(size) \(review.symbol) · \(localizedLabel("Stop", locale: locale)) @ \(price)"
             case .cancelEntry:
                 title = "Cancel working entry?"; message = "\(review.symbol) · Entry @ \(price)"
             }
