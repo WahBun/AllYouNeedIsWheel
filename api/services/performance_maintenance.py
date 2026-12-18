@@ -9,7 +9,7 @@ import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from api.services.performance_service import PerformanceError, fetch_flex, parse_flex, service
+from api.services.performance_service import FlexRequestError, PerformanceError, fetch_flex, parse_flex, service
 
 
 class MaintenanceError(ValueError):
@@ -100,6 +100,8 @@ class FlexTokenValidation:
             candidate = dict(job['config'], token=job['token'])
             daily = parse_flex(fetch_flex(candidate), job['account'])
             result = dict(state='ready', report_through=daily[-1]['date'])
+        except FlexRequestError as error:
+            result = dict(state='failed', error=error.validation_message())
         except PerformanceError as error:
             # These messages come from the existing fixed-message Flex parser
             # and downloader, which never include URLs, tokens or report rows.

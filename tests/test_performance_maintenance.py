@@ -78,6 +78,61 @@ class PerformanceMaintenanceTests(unittest.TestCase):
         self.assertEqual(state['state'], 'failed')
         self.assertNotIn('secret', json.dumps(state))
 
+    def test_broker_rejection_returns_only_allowlisted_details_to_phone(self):
+        before = self.path.read_bytes()
+        for i, (code, hint) in enumerate([
+            ('1012', 'expired'),
+            ('1013', 'IP restriction'),
+            ('1014', 'Activity Flex Query'),
+            ('1015', 'current Flex token'),
+            ('1025', 'Too many failed attempts'),
+            ('fixture-private-value', 'could not generate'),
+        ]):
+            with self.subTest(code=code), patch(
+                'api.services.performance_service.download', return_value=(
+                    '<FlexStatementResponse><Status>Fail</Status>'
+                    f'<ErrorCode>{code}</ErrorCode>'
+                    '<ErrorMessage>fixture-secret</ErrorMessage></FlexStatementResponse>'
+                )
+            ) as download:
+                initial = self.validator.start('U_TEST', 'epoch', f'fixture-new-{i}', None)
+                for _ in range(200):
+                    status = self.validator.status(initial['id'], 'U_TEST', 'epoch')
+                    if status['state'] != 'validating':
+                        break
+                    time.sleep(.005)
+                self.assertEqual(status['state'], 'failed')
+                self.assertIn(hint, status['error'])
+                self.assertNotIn('fixture', status['error'])
+                self.assertEqual(download.call_count, 1)
+                with self.assertRaises(maintenance.MaintenanceError):
+                    self.validator.save(initial['id'], 'U_TEST', 'epoch')
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_phone_poll_receives_specific_flex_error_and_save_is_blocked(self):
+        from api.routes import maintenance as routes
+        app = Flask(__name__); app.testing = True; app.register_blueprint(routes.bp)
+        reply = ('<FlexStatementResponse><Status>Fail</Status><ErrorCode>1025</ErrorCode>'
+                 '<ErrorMessage>fixture-sensitive</ErrorMessage></FlexStatementResponse>')
+        before = self.path.read_bytes()
+        with patch.object(routes, 'validation', self.validator), patch.object(
+            routes, 'context', return_value=('U_TEST', 'epoch')
+        ), patch('api.services.performance_service.download', return_value=reply):
+            client = app.test_client()
+            start = client.post('/api/maintenance/flex/validate', json={'token': 'fixture-new'})
+            self.assertEqual(start.status_code, 202)
+            ident = start.json['id']
+            for _ in range(200):
+                status = client.get('/api/maintenance/flex/validation/' + ident)
+                if status.json['state'] != 'validating':
+                    break
+                time.sleep(.005)
+            self.assertEqual(status.json['state'], 'failed')
+            self.assertIn('1025', status.json['error'])
+            self.assertNotIn('fixture', str(status.json))
+            self.assertEqual(client.post('/api/maintenance/flex/save', json={'id': ident}).status_code, 409)
+            self.assertEqual(self.path.read_bytes(), before)
+
     def test_account_epoch_expiry_and_changed_config_reject_save(self):
         result = self.ready()
         for account, epoch in [('DU_OTHER', 'epoch'), ('U_TEST', 'changed')]:

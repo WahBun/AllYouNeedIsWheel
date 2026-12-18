@@ -18,6 +18,26 @@ class PerformanceError(ValueError):
     pass
 
 
+class FlexRequestError(PerformanceError):
+    """Keep broker reply text private; expose only recognized error codes."""
+    instructions = {
+        '1012': 'The Flex token expired. Use the current token from IBKR.',
+        '1013': 'Check the token IP restriction against the Mini internet connection.',
+        '1014': 'Check the Activity Flex Query configured on Mini.',
+        '1015': 'Check that you pasted the current Flex token, not the Query ID.',
+        '1025': 'Too many failed attempts. Wait before validating again.',
+    }
+
+    def __init__(self, fallback, code):
+        super().__init__(fallback)
+        self.code = code if code in self.instructions else None
+
+    def validation_message(self):
+        if not self.code:
+            return str(self)
+        return f"IBKR Flex ({self.code}): {self.instructions[self.code]}"
+
+
 def number(value):
     try:
         result = float(str(value).replace(',', '').rstrip('%'))
@@ -193,7 +213,8 @@ def fetch_flex(config):
     root = ET.fromstring(fetch('SendRequest', query))
     reference = root.findtext('ReferenceCode')
     if root.findtext('Status') != 'Success' or not reference:
-        raise PerformanceError('IBKR could not generate the Flex report; check query and token.')
+        raise FlexRequestError('IBKR could not generate the Flex report; check query and token.',
+                               root.findtext('ErrorCode'))
     # Keep polling the same reference: full multi-account reports can take
     # over a minute. This runs off the Gateway thread and preserves old data.
     for wait in (1, 2, 4, 8, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10):
@@ -203,7 +224,7 @@ def fetch_flex(config):
             return text
         status = ET.fromstring(text)
         if status.findtext('ErrorCode') not in ('1019', '1018'):
-            raise PerformanceError('IBKR rejected the Flex report request.')
+            raise FlexRequestError('IBKR rejected the Flex report request.', status.findtext('ErrorCode'))
     raise PerformanceError('Flex report is still generating; retry later.')
 
 
