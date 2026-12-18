@@ -182,10 +182,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def download(url):
+def download(url, *, direct_https=False):
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'Wheel/0.2', 'Cache-Control': 'no-cache'})
-        with urllib.request.build_opener(NoRedirect).open(req, timeout=20) as response:
+        handlers = [NoRedirect]
+        if direct_https:
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        with urllib.request.build_opener(*handlers).open(req, timeout=20) as response:
             content = response.read(32 * 1024 * 1024 + 1)
         if len(content) > 32 * 1024 * 1024:
             raise PerformanceError('Report exceeds size limit.')
@@ -209,7 +212,12 @@ def fetch_flex(config):
         params = {'t': token, 'q': q, 'v': '3'}
         if action == 'SendRequest':
             params.update(fd=start.strftime('%Y%m%d'), td=end.strftime('%Y%m%d'))
-        return download(base + action + '?' + urllib.parse.urlencode(params))
+        url = base + action + '?' + urllib.parse.urlencode(params)
+        # Mini may opt into direct HTTPS for Flex only. No automatic retry on
+        # another route: IBKR can count failed requests across a shared proxy.
+        if config.get('flex_direct_https') is True:
+            return download(url, direct_https=True)
+        return download(url)
     root = ET.fromstring(fetch('SendRequest', query))
     reference = root.findtext('ReferenceCode')
     if root.findtext('Status') != 'Success' or not reference:
